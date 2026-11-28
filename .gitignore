@@ -1,0 +1,15 @@
+# Binaires compilés
+*.exe
+/bin/
+
+# Données du serveur (journal AOF)
+*.aof
+
+# Secrets et config locale
+.env
+.env.*
+
+# Tests et profils
+*.test
+*.out
+*.prof
