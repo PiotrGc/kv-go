@@ -1,0 +1,166 @@
+// Package resp lit et écrit le protocole de Redis, RESP2 (REdis Serialization Protocol).
+// Ce fichier : la lecture d'une commande envoyée par un client.
+// Utilisé par : le serveur (à partir de la V0.1), qui lit les commandes l'une après l'autre.
+//
+// Une commande arrive toujours sous la forme d'un tableau de « bulk strings » :
+//
+//	*2\r\n        ← un tableau de 2 éléments
+//	$3\r\nGET\r\n ← une bulk string de 3 octets : GET
+//	$3\r\nfoo\r\n ← une bulk string de 3 octets : foo
+//
+// Spécification : https://redis.io/docs/latest/develop/reference/protocol-spec/
+package resp
+
+import (
+	"bufio"
+	"bytes"
+	"io"
+	"strconv"
+	"strings"
+)
+
+// Limites sur ce qu'un client peut envoyer. Tout ce qui arrive sur la socket est non fiable :
+// sans ces limites, un client pourrait annoncer « *999999999 » et nous faire réserver des Go.
+const (
+	MaxArgs    = 1024     // arguments par commande
+	MaxBulk    = 8 << 20  // 8 Mio par argument
+	MaxCommand = 16 << 20 // 16 Mio pour toute la commande (sinon 1024 × 8 Mio = 8 Gio)
+	MaxLine    = 64 << 10 // 64 Kio pour une ligne d'en-tête (« *2 » ou « $3 »)
+)
+
+// ProtocolError : le client a envoyé quelque chose qui n'est pas du RESP valide.
+// Le serveur répond « -ERR Protocol error: … », puis ferme la connexion : on ne sait plus où
+// commence la commande suivante. Les messages sont ceux de Redis, en anglais, car c'est ce
+// qu'affichent les clients Redis.
+type ProtocolError struct{ Msg string }
+
+func (e *ProtocolError) Error() string { return "Protocol error: " + e.Msg }
+
+func protoErr(msg string) error { return &ProtocolError{msg} }
+
+// NewReader enveloppe la connexion dans un lecteur avec tampon (16 Kio, comme Redis).
+// Sans tampon, chaque octet lu coûterait un appel système. Le serveur garde ce même lecteur
+// pour toute la connexion : il contient peut-être déjà le début de la commande suivante (pipelining).
+func NewReader(r io.Reader) *bufio.Reader {
+	return bufio.NewReaderSize(r, 16<<10)
+}
+
+// ReadCommand lit une commande complète et rend ses arguments (le nom de la commande compris).
+// Rend io.EOF si le client a fermé proprement entre deux commandes, io.ErrUnexpectedEOF s'il a
+// fermé au milieu d'une commande, et une *ProtocolError si les octets sont invalides.
+func ReadCommand(br *bufio.Reader) ([][]byte, error) {
+	for {
+		line, err := readLine(br)
+		if err != nil {
+			return nil, err // io.EOF ici = fermeture propre, avant le premier octet
+		}
+		if line == "" || line[0] != '*' {
+			// Redis accepte aussi des commandes tapées à la main (« PING\r\n »), dites inline.
+			// Les vrais clients envoient toujours des tableaux : c'est noté en « Plus tard ».
+			return nil, protoErr("inline commands are not supported")
+		}
+		n, ok := parseInt(line[1:])
+		if !ok || n > MaxArgs {
+			return nil, protoErr("invalid multibulk length")
+		}
+		if n <= 0 {
+			continue // tableau vide ou « nul » : Redis l'ignore et attend la commande suivante
+		}
+		return readArgs(br, int(n))
+	}
+}
+
+// readArgs lit les n bulk strings qui suivent l'en-tête « *n ».
+func readArgs(br *bufio.Reader, n int) ([][]byte, error) {
+	args := make([][]byte, 0, n) // n ≤ MaxArgs : la réservation reste petite
+	total := 0
+	for range n {
+		line, err := readLine(br)
+		if err != nil {
+			return nil, unexpected(err)
+		}
+		if line == "" || line[0] != '$' {
+			return nil, protoErr("expected '$', got '" + line[:min(1, len(line))] + "'")
+		}
+		size, ok := parseInt(line[1:])
+		if !ok || size < 0 || size > MaxBulk {
+			return nil, protoErr("invalid bulk length")
+		}
+		// La limite par commande se vérifie à l'annonce, avant de lire les données.
+		if total += int(size); total > MaxCommand {
+			return nil, protoErr("command too big")
+		}
+
+		// io.CopyN remplit le tampon au fur et à mesure que les octets arrivent. On ne réserve pas
+		// d'un coup la taille annoncée : un client qui annonce 8 Mio sans rien envoyer ne coûte rien.
+		var buf bytes.Buffer
+		if _, err := io.CopyN(&buf, br, size+2); err != nil {
+			return nil, unexpected(err)
+		}
+		b := buf.Bytes()
+		// La taille annoncée dit où finit l'argument : juste après, il doit y avoir \r\n.
+		if b[size] != '\r' || b[size+1] != '\n' {
+			return nil, protoErr("expected CRLF")
+		}
+		args = append(args, b[:size])
+	}
+	return args, nil
+}
+
+// readLine lit une ligne terminée par \r\n et la rend sans le \r\n.
+// Un \n seul ou un \r seul est refusé : on est strict, comme pour le Serveur HTTP.
+// Au-delà de MaxLine octets sans fin de ligne, on s'arrête sans lire la suite.
+func readLine(br *bufio.Reader) (string, error) {
+	var sb strings.Builder
+	for {
+		c, err := br.ReadByte()
+		if err != nil {
+			if err == io.EOF && sb.Len() > 0 {
+				return "", io.ErrUnexpectedEOF
+			}
+			return "", err
+		}
+		switch c {
+		case '\n':
+			return "", protoErr("expected CRLF")
+		case '\r':
+			next, err := br.ReadByte()
+			if err != nil {
+				return "", unexpected(err)
+			}
+			if next != '\n' {
+				return "", protoErr("expected CRLF")
+			}
+			return sb.String(), nil
+		}
+		if sb.Len() == MaxLine {
+			return "", protoErr("line too long")
+		}
+		sb.WriteByte(c)
+	}
+}
+
+// parseInt lit un entier écrit en décimal strict : un « - » facultatif, puis des chiffres.
+// strconv.ParseInt seul accepterait aussi « +5 ». Un nombre trop grand pour un int64 est refusé
+// par ParseInt (err != nil).
+func parseInt(s string) (int64, bool) {
+	digits := strings.TrimPrefix(s, "-")
+	if digits == "" {
+		return 0, false
+	}
+	for i := range len(digits) {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	return n, err == nil
+}
+
+// unexpected : au milieu d'une commande, une fin de flux n'est pas une fermeture propre.
+func unexpected(err error) error {
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
