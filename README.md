@@ -6,12 +6,18 @@ Projet d'apprentissage. Il n'est pas affilié à Redis : « Redis » est une mar
 
 ## État
 - [x] **V0.0** : le parser RESP2 (lecture des commandes, écriture des 5 types de réponse), avec des limites de taille, des refus stricts et du fuzzing
-- [ ] V0.1 : serveur TCP, PING et ECHO, pipelining, compatible `redis-cli`
+- [x] **V0.1** : serveur TCP (une goroutine par client, limite de clients, délais, arrêt propre sur Ctrl+C), PING et ECHO, pipelining, erreurs au mot près de Redis. Le test avec `redis-cli` reste à faire
 - [ ] V0.2 : SET, GET, DEL, INCR… depuis plusieurs clients
 - [ ] V0.3 : expiration des clés (paresseuse + ménage actif)
 - [ ] V0.4 : limite de mémoire
 - [ ] V0.5 : persistance AOF
 - [ ] V1.0 : benchmark face à Redis et release
+
+## Lancer
+```sh
+go run ./cmd/kv-go              # écoute sur 127.0.0.1:6380 (6380 pour ne pas gêner un vrai Redis)
+redis-cli -p 6380 PING          # depuis un autre terminal
+```
 
 ## Tests
 ```sh
