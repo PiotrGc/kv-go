@@ -52,6 +52,7 @@ type Server struct {
 	ln      net.Listener
 	conns   map[net.Conn]struct{} // les clients connectés (une map utilisée comme ensemble)
 	closing bool                  // Shutdown a commencé
+	stopExp chan struct{}         // fermé par Shutdown pour arrêter le ménage actif des clés expirées
 	wg      sync.WaitGroup        // compte les clients en cours, pour que Shutdown sache quand c'est fini
 }
 
@@ -66,6 +67,9 @@ func (s *Server) Serve(ln net.Listener) error {
 	if s.DB == nil {
 		s.DB = store.New()
 	}
+	// Le ménage actif tourne dans sa propre goroutine tant que le serveur tourne (V0.3).
+	s.stopExp = make(chan struct{})
+	go s.DB.RunExpirer(s.stopExp)
 	s.mu.Unlock()
 
 	// Sémaphore : un channel de capacité MaxClients. Prendre une place = y envoyer une valeur.
@@ -213,6 +217,10 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	s.closing = true
 	ln := s.ln
+	if s.stopExp != nil {
+		close(s.stopExp) // arrête le ménage actif
+		s.stopExp = nil
+	}
 	// Un délai « maintenant » réveille les goroutines qui attendent une commande (Peek).
 	for c := range s.conns {
 		c.SetReadDeadline(time.Now())

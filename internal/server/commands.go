@@ -1,6 +1,6 @@
 // Les commandes que le serveur sait exécuter, et l'aiguillage d'une commande vers sa fonction.
 // Utilisé par : server.go (handleConn), une fois la commande lue.
-// V0.1 : PING et ECHO. V0.2 : les commandes de données (data.go).
+// V0.1 : PING et ECHO. V0.2 : les commandes de données (data.go). V0.3 : l'expiration (expire.go).
 package server
 
 import (
@@ -32,6 +32,13 @@ var commands = map[string]command{
 	"DECR":   {arity: 2, run: decr},
 	"INCRBY": {arity: 3, run: incrby},
 	"KEYS":   {arity: 2, run: keys},
+	// V0.3 : l'expiration (expire.go).
+	"EXPIRE":  {arity: -3, run: expireCmd(1000)},
+	"PEXPIRE": {arity: -3, run: expireCmd(1)},
+	"TTL":     {arity: 2, run: ttl},
+	"PTTL":    {arity: 2, run: pttl},
+	"PERSIST": {arity: 2, run: persist},
+	"DBSIZE":  {arity: 1, run: dbsize},
 }
 
 // execute trouve la commande, vérifie son nombre d'arguments, puis l'exécute.

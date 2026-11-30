@@ -8,7 +8,7 @@ Projet d'apprentissage. Il n'est pas affilié à Redis : « Redis » est une mar
 - [x] **V0.0** : le parser RESP2 (lecture des commandes, écriture des 5 types de réponse), avec des limites de taille, des refus stricts et du fuzzing
 - [x] **V0.1** : serveur TCP (une goroutine par client, limite de clients, délais, arrêt propre sur Ctrl+C), PING et ECHO, pipelining, erreurs au mot près de Redis. Testé avec le vrai `redis-cli` et `redis-benchmark` : 49 000 PING/s, 707 000 avec un pipeline de 16
 - [x] **V0.2** : SET, GET, DEL, EXISTS, INCR, DECR, INCRBY et KEYS (motifs `*`, `?`, `[a-c]` comme Redis), dans un store protégé par un `sync.RWMutex`. 100 clients × 1000 INCR donnent exactement 100 000. `redis-benchmark` : ~42 000 SET ou GET/s, ~480 000 à 590 000 avec un pipeline de 16
-- [ ] V0.3 : expiration des clés (paresseuse + ménage actif)
+- [x] **V0.3** : expiration des clés. SET avec EX, PX, NX et XX, puis EXPIRE, PEXPIRE, TTL, PTTL, PERSIST et DBSIZE. Une clé expirée n'existe plus pour aucune commande (expiration paresseuse), et le ménage actif reprend l'algorithme de Redis (20 clés tirées, 10 fois par seconde). 100 000 clés jamais relues sont effacées en moins de 2 s
 - [ ] V0.4 : limite de mémoire
 - [ ] V0.5 : persistance AOF
 - [ ] V1.0 : benchmark face à Redis et release

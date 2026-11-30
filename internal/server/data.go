@@ -1,4 +1,5 @@
-// Les commandes de données de la V0.2 : SET, GET, DEL, EXISTS, INCR, DECR, INCRBY et KEYS.
+// Les commandes de données de la V0.2 : GET, DEL, EXISTS, INCR, DECR, INCRBY et KEYS.
+// SET, qui a des options d'expiration depuis la V0.3, est dans expire.go.
 // Utilisé par : la table commands (commands.go). Les données elles-mêmes sont dans internal/store.
 // Les réponses et les erreurs reprennent celles de Redis 7, au mot près.
 package server
@@ -10,19 +11,6 @@ import (
 	"github.com/PiotrGc/kv-go/internal/resp"
 	"github.com/PiotrGc/kv-go/internal/store"
 )
-
-// set : SET clé valeur → OK. Les options (EX, PX, NX, XX) arrivent en V0.3 : en attendant, tout
-// argument en plus reçoit « syntax error », comme une option inconnue chez Redis.
-func set(db *store.Store, w *bufio.Writer, args [][]byte) {
-	if len(args) > 3 {
-		resp.WriteError(w, "ERR syntax error")
-		return
-	}
-	// args[2] peut être stocké tel quel : le parser crée une nouvelle tranche par argument, et
-	// personne ne la modifie ensuite.
-	db.Set(string(args[1]), args[2])
-	resp.WriteSimple(w, "OK")
-}
 
 // get : GET clé → la valeur, ou « rien » ($-1) si la clé n'existe pas.
 func get(db *store.Store, w *bufio.Writer, args [][]byte) {

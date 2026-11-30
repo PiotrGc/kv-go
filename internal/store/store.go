@@ -1,6 +1,6 @@
 // Package store garde les données en mémoire : une table clé → valeur, partagée par tous les clients.
-// Utilisé par : internal/server (les commandes SET, GET, INCR…).
-// V0.2 : des chaînes seulement. L'expiration arrive en V0.3, la limite de mémoire en V0.4.
+// Utilisé par : internal/server (les commandes SET, GET, INCR, EXPIRE…).
+// V0.2 : des chaînes. V0.3 : l'expiration (expire.go pour le ménage actif). V0.4 : la limite de mémoire.
 package store
 
 import (
@@ -8,6 +8,7 @@ import (
 	"math"
 	"strconv"
 	"sync"
+	"time"
 )
 
 // Les erreurs de IncrBy. Le serveur les traduit en messages de Redis.
@@ -16,47 +17,113 @@ var (
 	ErrOverflow   = errors.New("increment or decrement would overflow")
 )
 
+// Valeurs spéciales rendues par TTL, les mêmes que Redis.
+const (
+	TTLMissing = -2 // la clé n'existe pas
+	TTLNone    = -1 // la clé existe, sans échéance
+)
+
 // Store : la table des données. Toutes les méthodes peuvent être appelées depuis plusieurs
-// goroutines en même temps (une par client).
+// goroutines en même temps (une par client, plus le ménage actif).
 //
 // Règle importante : une valeur stockée n'est JAMAIS modifiée sur place. SET et INCR mettent une
 // nouvelle tranche à la place de l'ancienne. Un GET peut donc rendre la tranche et l'écrire au client
 // après avoir rendu le verrou, sans risque qu'un autre client la change pendant l'envoi.
+//
+// Expiration : une clé dont l'heure d'échéance est passée n'existe plus pour personne, même si elle
+// est encore en mémoire. Elle est vraiment supprimée par la prochaine écriture qui la touche, ou par
+// le ménage actif (expire.go). Les lectures (RLock) ne peuvent pas supprimer : elles font comme si
+// la clé n'existait pas.
 type Store struct {
-	// sync.RWMutex : plusieurs lecteurs à la fois (RLock), ou un seul écrivain (Lock). Les GET, très
-	// fréquents, ne se bloquent pas entre eux.
-	mu   sync.RWMutex
-	data map[string][]byte
+	// Now donne l'heure. Les tests y mettent une fausse horloge. À régler avant toute utilisation.
+	Now func() time.Time
+
+	// sync.RWMutex : plusieurs lecteurs à la fois (RLock), ou un seul écrivain (Lock).
+	mu      sync.RWMutex
+	data    map[string][]byte
+	expires map[string]int64 // échéance en millisecondes depuis 1970 (UnixMilli), seulement pour les clés qui en ont une
 }
 
-// New crée un store vide.
+// SetOptions : les options de SET. ExpireAt = 0 : pas d'échéance (et une échéance existante est
+// retirée). NX : seulement si la clé n'existe pas. XX : seulement si elle existe.
+type SetOptions struct {
+	ExpireAt int64
+	NX, XX   bool
+}
+
+// New crée un store vide, sur la vraie horloge.
 func New() *Store {
-	return &Store{data: map[string][]byte{}}
+	return &Store{Now: time.Now, data: map[string][]byte{}, expires: map[string]int64{}}
 }
 
-// Get rend la valeur de key, et false si elle n'existe pas.
+// nowMs : l'heure actuelle en millisecondes, l'unité de Redis.
+func (s *Store) nowMs() int64 { return s.Now().UnixMilli() }
+
+// alive dit si key existe et n'a pas expiré. Lecture seule : utilisable sous RLock.
+func (s *Store) alive(key string, now int64) bool {
+	if _, ok := s.data[key]; !ok {
+		return false
+	}
+	at, has := s.expires[key]
+	return !has || at > now // Redis : expirée dès que l'échéance est atteinte (≤ maintenant)
+}
+
+// purge supprime key si elle a expiré, et dit si elle existe encore. Demande le verrou d'écriture.
+func (s *Store) purge(key string, now int64) bool {
+	if s.alive(key, now) {
+		return true
+	}
+	s.remove(key)
+	return false
+}
+
+// remove supprime key et son échéance. Demande le verrou d'écriture.
+func (s *Store) remove(key string) {
+	delete(s.data, key)
+	delete(s.expires, key)
+}
+
+// Get rend la valeur de key, et false si elle n'existe pas (ou a expiré).
 func (s *Store) Get(key string) ([]byte, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	v, ok := s.data[key]
-	return v, ok
+	if !s.alive(key, s.nowMs()) {
+		return nil, false
+	}
+	return s.data[key], true
 }
 
-// Set pose (ou remplace) la valeur de key. value ne doit plus être modifiée par l'appelant.
+// Set pose la valeur de key, sans échéance (une échéance existante est retirée, comme Redis).
 func (s *Store) Set(key string, value []byte) {
+	s.SetOpt(key, value, SetOptions{})
+}
+
+// SetOpt pose la valeur de key avec des options, et dit si elle a été posée (NX ou XX peuvent
+// l'empêcher). value ne doit plus être modifiée par l'appelant.
+func (s *Store) SetOpt(key string, value []byte, opt SetOptions) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	exists := s.purge(key, s.nowMs())
+	if (opt.NX && exists) || (opt.XX && !exists) {
+		return false
+	}
 	s.data[key] = value
+	if opt.ExpireAt != 0 {
+		s.expires[key] = opt.ExpireAt
+	} else {
+		delete(s.expires, key)
+	}
+	return true
 }
 
-// Del supprime les clés et rend le nombre de clés qui existaient vraiment.
+// Del supprime les clés et rend le nombre de clés qui existaient vraiment (non expirées).
 func (s *Store) Del(keys ...string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	n := 0
+	now, n := s.nowMs(), 0
 	for _, k := range keys {
-		if _, ok := s.data[k]; ok {
-			delete(s.data, k)
+		if s.purge(k, now) {
+			s.remove(k)
 			n++
 		}
 	}
@@ -67,9 +134,9 @@ func (s *Store) Del(keys ...string) int {
 func (s *Store) Exists(keys ...string) int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	n := 0
+	now, n := s.nowMs(), 0
 	for _, k := range keys {
-		if _, ok := s.data[k]; ok {
+		if s.alive(k, now) {
 			n++
 		}
 	}
@@ -78,13 +145,13 @@ func (s *Store) Exists(keys ...string) int {
 
 // IncrBy ajoute delta à la valeur entière de key (0 si key n'existe pas) et rend le résultat.
 // Lire, ajouter et écrire se font sous le même verrou : sans ça, deux INCR simultanés pourraient
-// lire la même valeur, et un des deux incréments serait perdu.
+// lire la même valeur, et un des deux incréments serait perdu. L'échéance est gardée, comme Redis.
 func (s *Store) IncrBy(key string, delta int64) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var cur int64
-	if v, ok := s.data[key]; ok {
-		n, ok := ParseInt(v)
+	if s.purge(key, s.nowMs()) {
+		n, ok := ParseInt(s.data[key])
 		if !ok {
 			return 0, ErrNotInteger
 		}
@@ -100,14 +167,69 @@ func (s *Store) IncrBy(key string, delta int64) (int64, error) {
 	return cur, nil
 }
 
-// Keys rend les clés qui correspondent au motif (voir Match). L'ordre n'est pas garanti.
+// Expire donne à key l'échéance at (UnixMilli). Rend false si key n'existe pas. Une échéance déjà
+// passée supprime la clé tout de suite, comme EXPIRE avec un nombre négatif chez Redis.
+func (s *Store) Expire(key string, at int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.nowMs()
+	if !s.purge(key, now) {
+		return false
+	}
+	if at <= now {
+		s.remove(key)
+	} else {
+		s.expires[key] = at
+	}
+	return true
+}
+
+// TTL rend le temps qui reste à key, en millisecondes, ou TTLMissing / TTLNone.
+func (s *Store) TTL(key string) int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	now := s.nowMs()
+	if !s.alive(key, now) {
+		return TTLMissing
+	}
+	at, has := s.expires[key]
+	if !has {
+		return TTLNone
+	}
+	return at - now
+}
+
+// Persist retire l'échéance de key. Rend true s'il y en avait une.
+func (s *Store) Persist(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.purge(key, s.nowMs()) {
+		return false
+	}
+	if _, has := s.expires[key]; !has {
+		return false
+	}
+	delete(s.expires, key)
+	return true
+}
+
+// Len rend le nombre de clés en mémoire, y compris celles qui ont expiré sans être encore
+// supprimées (comme DBSIZE chez Redis).
+func (s *Store) Len() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.data)
+}
+
+// Keys rend les clés vivantes qui correspondent au motif (voir Match). L'ordre n'est pas garanti.
 // Comme chez Redis, c'est lent sur une grosse base : toutes les clés sont parcourues, verrou tenu.
 func (s *Store) Keys(pattern string) []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	now := s.nowMs()
 	var keys []string
 	for k := range s.data {
-		if Match(pattern, k) {
+		if s.alive(k, now) && Match(pattern, k) {
 			keys = append(keys, k)
 		}
 	}
