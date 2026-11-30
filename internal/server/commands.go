@@ -39,6 +39,8 @@ var commands = map[string]command{
 	"PTTL":    {arity: 2, run: pttl},
 	"PERSIST": {arity: 2, run: persist},
 	"DBSIZE":  {arity: 1, run: dbsize},
+	// V0.4 : la mémoire (memory.go).
+	"INFO": {arity: -1, run: info},
 }
 
 // execute trouve la commande, vérifie son nombre d'arguments, puis l'exécute.

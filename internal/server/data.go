@@ -48,12 +48,15 @@ func incrby(db *store.Store, w *bufio.Writer, args [][]byte) {
 
 func incrBy(db *store.Store, w *bufio.Writer, key []byte, delta int64) {
 	n, err := db.IncrBy(string(key), delta)
-	// errors.Is : les deux erreurs du store (pas un entier, débordement) ont chacune leur message.
-	if errors.Is(err, store.ErrNotInteger) || errors.Is(err, store.ErrOverflow) {
+	// errors.Is : chaque erreur du store a son message. OOM a son propre préfixe chez Redis.
+	switch {
+	case errors.Is(err, store.ErrOOM):
+		writeOOM(w)
+	case err != nil: // pas un entier, ou débordement
 		resp.WriteError(w, "ERR "+err.Error())
-		return
+	default:
+		resp.WriteInt(w, n)
 	}
-	resp.WriteInt(w, n)
 }
 
 // keys : KEYS motif → un tableau des clés qui correspondent.

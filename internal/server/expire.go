@@ -52,11 +52,15 @@ func set(db *store.Store, w *bufio.Writer, args [][]byte) {
 		opt.ExpireAt = at
 	}
 	// args[2] peut être stocké tel quel : le parser crée une nouvelle tranche par argument.
-	if !db.SetOpt(string(args[1]), args[2], opt) {
-		resp.WriteNull(w)
-		return
+	ok, err := db.SetOpt(string(args[1]), args[2], opt)
+	switch {
+	case err != nil:
+		writeOOM(w) // la seule erreur possible : la limite de mémoire (V0.4)
+	case !ok:
+		resp.WriteNull(w) // NX ou XX a empêché l'écriture
+	default:
+		resp.WriteSimple(w, "OK")
 	}
-	resp.WriteSimple(w, "OK")
 }
 
 // expireCmd fabrique EXPIRE (unit = 1000, en secondes) et PEXPIRE (unit = 1, en millisecondes).

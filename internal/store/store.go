@@ -37,11 +37,14 @@ const (
 type Store struct {
 	// Now donne l'heure. Les tests y mettent une fausse horloge. À régler avant toute utilisation.
 	Now func() time.Time
+	// MaxMemory : la limite en octets (voir memory.go). 0 = pas de limite. À régler avant toute utilisation.
+	MaxMemory int64
 
 	// sync.RWMutex : plusieurs lecteurs à la fois (RLock), ou un seul écrivain (Lock).
 	mu      sync.RWMutex
 	data    map[string][]byte
 	expires map[string]int64 // échéance en millisecondes depuis 1970 (UnixMilli), seulement pour les clés qui en ont une
+	used    int64            // octets comptés (entrySize de chaque clé), tenu à jour à chaque écriture
 }
 
 // SetOptions : les options de SET. ExpireAt = 0 : pas d'échéance (et une échéance existante est
@@ -77,10 +80,23 @@ func (s *Store) purge(key string, now int64) bool {
 	return false
 }
 
-// remove supprime key et son échéance. Demande le verrou d'écriture.
+// remove supprime key et son échéance, et rend ses octets au compteur. Demande le verrou d'écriture.
 func (s *Store) remove(key string) {
+	s.used -= s.sizeOf(key)
 	delete(s.data, key)
 	delete(s.expires, key)
+}
+
+// put stocke value sous key en tenant le compteur à jour, ou rend ErrOOM si ça dépasse la limite.
+// Demande le verrou d'écriture. C'est le seul endroit qui écrit dans s.data.
+func (s *Store) put(key string, value []byte) error {
+	oldSize, newSize := s.sizeOf(key), entrySize(key, value)
+	if !s.fits(oldSize, newSize) {
+		return ErrOOM
+	}
+	s.used += newSize - oldSize
+	s.data[key] = value
+	return nil
 }
 
 // Get rend la valeur de key, et false si elle n'existe pas (ou a expiré).
@@ -94,26 +110,31 @@ func (s *Store) Get(key string) ([]byte, bool) {
 }
 
 // Set pose la valeur de key, sans échéance (une échéance existante est retirée, comme Redis).
-func (s *Store) Set(key string, value []byte) {
-	s.SetOpt(key, value, SetOptions{})
+// Rend ErrOOM si la limite de mémoire serait dépassée.
+func (s *Store) Set(key string, value []byte) error {
+	_, err := s.SetOpt(key, value, SetOptions{})
+	return err
 }
 
 // SetOpt pose la valeur de key avec des options, et dit si elle a été posée (NX ou XX peuvent
-// l'empêcher). value ne doit plus être modifiée par l'appelant.
-func (s *Store) SetOpt(key string, value []byte, opt SetOptions) bool {
+// l'empêcher). Rend ErrOOM si la limite de mémoire serait dépassée : rien n'est alors modifié.
+// value ne doit plus être modifiée par l'appelant.
+func (s *Store) SetOpt(key string, value []byte, opt SetOptions) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	exists := s.purge(key, s.nowMs())
 	if (opt.NX && exists) || (opt.XX && !exists) {
-		return false
+		return false, nil
 	}
-	s.data[key] = value
+	if err := s.put(key, value); err != nil {
+		return false, err
+	}
 	if opt.ExpireAt != 0 {
 		s.expires[key] = opt.ExpireAt
 	} else {
 		delete(s.expires, key)
 	}
-	return true
+	return true, nil
 }
 
 // Del supprime les clés et rend le nombre de clés qui existaient vraiment (non expirées).
@@ -163,7 +184,10 @@ func (s *Store) IncrBy(key string, delta int64) (int64, error) {
 		return 0, ErrOverflow
 	}
 	cur += delta
-	s.data[key] = strconv.AppendInt(nil, cur, 10)
+	// 9 → 10 prend un octet de plus : même un INCR peut dépasser la limite.
+	if err := s.put(key, strconv.AppendInt(nil, cur, 10)); err != nil {
+		return 0, err
+	}
 	return cur, nil
 }
 

@@ -148,21 +148,21 @@ func TestExpireCasLimites(t *testing.T) {
 
 func TestSetNXXX(t *testing.T) {
 	s, h := nouveau()
-	if s.SetOpt("a", []byte("1"), SetOptions{XX: true}) {
+	if pose(s.SetOpt("a", []byte("1"), SetOptions{XX: true})) {
 		t.Error("SET XX sur une clé absente a réussi")
 	}
-	if !s.SetOpt("a", []byte("1"), SetOptions{NX: true}) {
+	if !pose(s.SetOpt("a", []byte("1"), SetOptions{NX: true})) {
 		t.Error("SET NX sur une clé absente a échoué")
 	}
-	if s.SetOpt("a", []byte("2"), SetOptions{NX: true}) {
+	if pose(s.SetOpt("a", []byte("2"), SetOptions{NX: true})) {
 		t.Error("SET NX sur une clé existante a réussi")
 	}
-	if !s.SetOpt("a", []byte("3"), SetOptions{XX: true, ExpireAt: dans(h, time.Second)}) {
+	if !pose(s.SetOpt("a", []byte("3"), SetOptions{XX: true, ExpireAt: dans(h, time.Second)})) {
 		t.Error("SET XX sur une clé existante a échoué")
 	}
 	h.avancer(time.Second)
 	// La clé a expiré : pour NX, elle n'existe plus.
-	if !s.SetOpt("a", []byte("4"), SetOptions{NX: true}) {
+	if !pose(s.SetOpt("a", []byte("4"), SetOptions{NX: true})) {
 		t.Error("SET NX sur une clé expirée a échoué")
 	}
 	if v, _ := s.Get("a"); string(v) != "4" {
@@ -211,3 +211,7 @@ func TestMenageActifSansEcheance(t *testing.T) {
 		t.Fatal("un cycle a supprimé une clé sans échéance")
 	}
 }
+
+// pose garde seulement « la valeur a-t-elle été posée ? » du résultat de SetOpt (sans limite de
+// mémoire, l'erreur est toujours nil).
+func pose(ok bool, _ error) bool { return ok }
