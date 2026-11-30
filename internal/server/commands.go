@@ -1,6 +1,6 @@
 // Les commandes que le serveur sait exécuter, et l'aiguillage d'une commande vers sa fonction.
 // Utilisé par : server.go (handleConn), une fois la commande lue.
-// V0.1 : PING et ECHO. Les commandes qui touchent aux données arrivent en V0.2.
+// V0.1 : PING et ECHO. V0.2 : les commandes de données (data.go).
 package server
 
 import (
@@ -8,24 +8,35 @@ import (
 	"strings"
 
 	"github.com/PiotrGc/kv-go/internal/resp"
+	"github.com/PiotrGc/kv-go/internal/store"
 )
 
 // command : une commande et son nombre d'arguments, nom compris, avec la convention de Redis.
 // arity > 0 : exactement arity. arity < 0 : au moins -arity. Ex. ECHO = 2 (ECHO + le message).
+// run reçoit le store partagé par tous les clients.
 type command struct {
 	arity int
-	run   func(w *bufio.Writer, args [][]byte)
+	run   func(db *store.Store, w *bufio.Writer, args [][]byte)
 }
 
 // commands : la table des commandes, par nom en majuscules (Redis ne tient pas compte de la casse).
+// Arités reprises de Redis (commande COMMAND INFO).
 var commands = map[string]command{
-	"PING": {arity: -1, run: ping},
-	"ECHO": {arity: 2, run: echo},
+	"PING":   {arity: -1, run: ping},
+	"ECHO":   {arity: 2, run: echo},
+	"SET":    {arity: -3, run: set},
+	"GET":    {arity: 2, run: get},
+	"DEL":    {arity: -2, run: del},
+	"EXISTS": {arity: -2, run: exists},
+	"INCR":   {arity: 2, run: incr},
+	"DECR":   {arity: 2, run: decr},
+	"INCRBY": {arity: 3, run: incrby},
+	"KEYS":   {arity: 2, run: keys},
 }
 
 // execute trouve la commande, vérifie son nombre d'arguments, puis l'exécute.
 // Une erreur ici (commande inconnue, mauvais nombre d'arguments) ne ferme pas la connexion.
-func execute(w *bufio.Writer, args [][]byte) {
+func execute(db *store.Store, w *bufio.Writer, args [][]byte) {
 	name := strings.ToUpper(string(args[0]))
 	cmd, ok := commands[name]
 	if !ok {
@@ -36,7 +47,7 @@ func execute(w *bufio.Writer, args [][]byte) {
 		resp.WriteError(w, wrongArgs(name))
 		return
 	}
-	cmd.run(w, args)
+	cmd.run(db, w, args)
 }
 
 // unknownCommand fabrique le message de Redis 7, mot pour mot :
@@ -65,7 +76,7 @@ func truncate(s string, n int) string {
 }
 
 // ping : « PONG », ou le message donné en argument (PING salut → salut).
-func ping(w *bufio.Writer, args [][]byte) {
+func ping(_ *store.Store, w *bufio.Writer, args [][]byte) {
 	switch len(args) {
 	case 1:
 		resp.WriteSimple(w, "PONG")
@@ -77,6 +88,6 @@ func ping(w *bufio.Writer, args [][]byte) {
 }
 
 // echo renvoie son argument tel quel.
-func echo(w *bufio.Writer, args [][]byte) {
+func echo(_ *store.Store, w *bufio.Writer, args [][]byte) {
 	resp.WriteBulk(w, args[1])
 }

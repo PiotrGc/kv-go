@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/PiotrGc/kv-go/internal/resp"
+	"github.com/PiotrGc/kv-go/internal/store"
 )
 
 // Valeurs par défaut quand le champ correspondant de Server vaut 0.
@@ -32,6 +33,8 @@ const (
 // Server relie une socket d'écoute aux commandes. Les champs se règlent avant Serve.
 // Un Server ne sert qu'une fois : après Shutdown, on en crée un autre.
 type Server struct {
+	// DB : les données, partagées par tous les clients. nil = un store vide, créé par Serve.
+	DB *store.Store
 	// MaxClients : nombre maximum de clients connectés en même temps. Au-delà, le nouveau client
 	// reçoit « -ERR max number of clients reached » et il est fermé, comme avec Redis.
 	MaxClients int
@@ -59,6 +62,9 @@ func (s *Server) Serve(ln net.Listener) error {
 	s.ln = ln
 	if s.conns == nil {
 		s.conns = map[net.Conn]struct{}{}
+	}
+	if s.DB == nil {
+		s.DB = store.New()
 	}
 	s.mu.Unlock()
 
@@ -149,7 +155,7 @@ func (s *Server) handleConn(conn net.Conn) {
 			}
 			return // sinon : client parti en pleine commande, ou délai dépassé
 		}
-		execute(bw, args)
+		execute(s.DB, bw, args)
 
 		// Pipelining : si d'autres commandes sont déjà arrivées (Buffered > 0), on les traite avant
 		// d'envoyer. 1000 PING reçus d'un coup partent ainsi en quelques envois au lieu de 1000.

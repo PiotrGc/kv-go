@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/PiotrGc/kv-go/internal/store"
 )
 
 // lancer démarre srv sur un port libre de 127.0.0.1 et l'arrête à la fin du test.
@@ -216,7 +218,7 @@ func TestMaxClients(t *testing.T) {
 
 // TestPanicRattrapee : une commande qui panique ferme sa connexion, mais le serveur continue.
 func TestPanicRattrapee(t *testing.T) {
-	commands["PANIQUE"] = command{arity: 1, run: func(*bufio.Writer, [][]byte) { panic("test") }}
+	commands["PANIQUE"] = command{arity: 1, run: func(*store.Store, *bufio.Writer, [][]byte) { panic("test") }}
 	t.Cleanup(func() { delete(commands, "PANIQUE") })
 	addr := lancer(t, &Server{Logf: func(string, ...any) {}})
 
