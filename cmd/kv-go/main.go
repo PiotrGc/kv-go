@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PiotrGc/kv-go/internal/aof"
 	"github.com/PiotrGc/kv-go/internal/server"
 	"github.com/PiotrGc/kv-go/internal/store"
 )
@@ -28,16 +29,50 @@ func main() {
 	port := flag.Int("port", 6380, "port d'écoute (1 à 65535)")
 	maxClients := flag.Int("max-clients", server.DefaultMaxClients, "nombre maximum de clients connectés")
 	maxMemory := flag.String("maxmemory", "256mb", "limite de mémoire des données (ex. 512kb, 256mb, 1gb ; 0 = sans limite)")
+	appendOnly := flag.Bool("appendonly", true, "garder les données dans un journal, rejoué au démarrage")
+	appendFile := flag.String("appendfilename", "appendonly.aof", "fichier du journal")
+	appendFsync := flag.String("appendfsync", "everysec", "écriture sur le disque : always, everysec ou no")
 	flag.Parse()
 	limit, err := parseSize(*maxMemory)
 	if err != nil {
 		log.Fatalf("maxmemory invalide : %v", err)
+	}
+	policy, err := aof.ParsePolicy(*appendFsync)
+	if err != nil {
+		log.Fatal(err)
 	}
 	if *port < 1 || *port > 65535 {
 		log.Fatalf("port invalide : %d", *port)
 	}
 	if *maxClients < 1 {
 		log.Fatalf("max-clients invalide : %d", *maxClients)
+	}
+
+	db := store.New()
+	db.MaxMemory = limit
+
+	// Le journal est rejoué AVANT d'ouvrir la socket : un client ne voit jamais des données à moitié
+	// rechargées. Puis on le rouvre en ajout, et le store y écrit chaque écriture (OnWrite).
+	if *appendOnly {
+		n, truncated, err := server.Replay(db, *appendFile)
+		if err != nil {
+			log.Fatalf("impossible de relire le journal : %v", err)
+		}
+		if truncated {
+			log.Printf("attention : la dernière commande de %s était coupée (crash ?), elle a été retirée", *appendFile)
+		}
+		log.Printf("%d commandes rejouées depuis %s (%d clés)", n, *appendFile, db.Len())
+		journal, err := aof.Open(*appendFile, policy)
+		if err != nil {
+			log.Fatalf("impossible d'ouvrir le journal : %v", err)
+		}
+		// defer : fermé à la sortie de main, après l'arrêt du serveur (dernier fsync compris).
+		defer func() {
+			if err := journal.Close(); err != nil {
+				log.Printf("journal : %v", err)
+			}
+		}()
+		db.OnWrite = journal.Append
 	}
 
 	// 127.0.0.1 seulement : joignable depuis ce PC, jamais depuis le réseau. Sans mot de passe,
@@ -47,10 +82,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("impossible d'écouter sur %s : %v", addr, err)
 	}
-	log.Printf("kv-go écoute sur %s (maxmemory %s) — Ctrl+C pour arrêter", addr, *maxMemory)
+	log.Printf("kv-go écoute sur %s (maxmemory %s, appendonly %v, appendfsync %s) — Ctrl+C pour arrêter",
+		addr, *maxMemory, *appendOnly, *appendFsync)
 
-	db := store.New()
-	db.MaxMemory = limit
 	srv := &server.Server{DB: db, MaxClients: *maxClients}
 
 	// signal.NotifyContext rend un contexte annulé quand le programme reçoit Ctrl+C (os.Interrupt).

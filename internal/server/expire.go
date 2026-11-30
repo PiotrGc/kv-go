@@ -135,3 +135,18 @@ func boolInt(b bool) int64 {
 	}
 	return 0
 }
+
+// pexpireat : PEXPIREAT clé heure-en-ms → comme EXPIRE, mais avec une heure absolue (UnixMilli).
+// C'est sous cette forme que le journal AOF écrit les échéances (V0.5).
+func pexpireat(db *store.Store, w *bufio.Writer, args [][]byte) {
+	if len(args) > 3 {
+		resp.WriteError(w, "ERR Unsupported option "+string(args[3]))
+		return
+	}
+	at, ok := store.ParseInt(args[2])
+	if !ok {
+		resp.WriteError(w, "ERR "+store.ErrNotInteger.Error())
+		return
+	}
+	resp.WriteInt(w, boolInt(db.Expire(string(args[1]), at)))
+}

@@ -39,6 +39,10 @@ type Store struct {
 	Now func() time.Time
 	// MaxMemory : la limite en octets (voir memory.go). 0 = pas de limite. À régler avant toute utilisation.
 	MaxMemory int64
+	// OnWrite reçoit chaque écriture qui a changé quelque chose, sous une forme rejouable (V0.5) :
+	// SET, PEXPIREAT (échéance absolue), INCRBY, PERSIST, DEL. Il est appelé SOUS LE VERROU, donc dans
+	// l'ordre exact des écritures. nil = pas de journal. À régler avant toute utilisation.
+	OnWrite func(args [][]byte)
 
 	// sync.RWMutex : plusieurs lecteurs à la fois (RLock), ou un seul écrivain (Lock).
 	mu      sync.RWMutex
@@ -80,11 +84,24 @@ func (s *Store) purge(key string, now int64) bool {
 	return false
 }
 
-// remove supprime key et son échéance, et rend ses octets au compteur. Demande le verrou d'écriture.
+// remove supprime key et son échéance, rend ses octets au compteur, et écrit un DEL dans le journal.
+// C'est aussi le cas d'une clé effacée parce qu'elle a expiré (comme Redis) : sans ce DEL, un INCR
+// qui recrée la clé après son expiration serait mal rejoué. Demande le verrou d'écriture.
 func (s *Store) remove(key string) {
+	if _, ok := s.data[key]; !ok {
+		return
+	}
 	s.used -= s.sizeOf(key)
 	delete(s.data, key)
 	delete(s.expires, key)
+	s.log([]byte("DEL"), []byte(key))
+}
+
+// log transmet une écriture à OnWrite, s'il y en a un. Demande le verrou d'écriture.
+func (s *Store) log(args ...[]byte) {
+	if s.OnWrite != nil {
+		s.OnWrite(args)
+	}
 }
 
 // put stocke value sous key en tenant le compteur à jour, ou rend ErrOOM si ça dépasse la limite.
@@ -129,8 +146,12 @@ func (s *Store) SetOpt(key string, value []byte, opt SetOptions) (bool, error) {
 	if err := s.put(key, value); err != nil {
 		return false, err
 	}
+	s.log([]byte("SET"), []byte(key), value)
 	if opt.ExpireAt != 0 {
 		s.expires[key] = opt.ExpireAt
+		// L'échéance est écrite en heure absolue : « EX 10 » rejoué une heure plus tard ne doit pas
+		// repartir pour 10 secondes.
+		s.log([]byte("PEXPIREAT"), []byte(key), strconv.AppendInt(nil, opt.ExpireAt, 10))
 	} else {
 		delete(s.expires, key)
 	}
@@ -188,6 +209,7 @@ func (s *Store) IncrBy(key string, delta int64) (int64, error) {
 	if err := s.put(key, strconv.AppendInt(nil, cur, 10)); err != nil {
 		return 0, err
 	}
+	s.log([]byte("INCRBY"), []byte(key), strconv.AppendInt(nil, delta, 10))
 	return cur, nil
 }
 
@@ -201,9 +223,10 @@ func (s *Store) Expire(key string, at int64) bool {
 		return false
 	}
 	if at <= now {
-		s.remove(key)
+		s.remove(key) // écrit un DEL dans le journal
 	} else {
 		s.expires[key] = at
+		s.log([]byte("PEXPIREAT"), []byte(key), strconv.AppendInt(nil, at, 10))
 	}
 	return true
 }
@@ -234,6 +257,7 @@ func (s *Store) Persist(key string) bool {
 		return false
 	}
 	delete(s.expires, key)
+	s.log([]byte("PERSIST"), []byte(key))
 	return true
 }
 

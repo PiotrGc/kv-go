@@ -62,3 +62,20 @@ func WriteArray(w *bufio.Writer, n int) {
 	w.Write(strconv.AppendInt(w.AvailableBuffer(), int64(n), 10))
 	w.WriteString("\r\n")
 }
+
+// AppendCommand ajoute à b une commande encodée en RESP (un tableau de bulk strings), exactement
+// comme un client l'enverrait, et rend la tranche agrandie. Sert au journal AOF : relu au démarrage
+// par le même parser que les commandes des clients.
+func AppendCommand(b []byte, args [][]byte) []byte {
+	b = append(b, '*')
+	b = strconv.AppendInt(b, int64(len(args)), 10)
+	b = append(b, "\r\n"...)
+	for _, a := range args {
+		b = append(b, '$')
+		b = strconv.AppendInt(b, int64(len(a)), 10)
+		b = append(b, "\r\n"...)
+		b = append(b, a...)
+		b = append(b, "\r\n"...)
+	}
+	return b
+}

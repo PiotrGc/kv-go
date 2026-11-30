@@ -96,3 +96,14 @@ func FuzzReadCommand(f *testing.F) {
 		}
 	})
 }
+
+// FuzzAppendCommand : une commande encodée par AppendCommand se relit à l'identique avec ReadCommand.
+func FuzzAppendCommand(f *testing.F) {
+	f.Add([]byte("SET"), []byte("k\r\n"), []byte(""))
+	f.Fuzz(func(t *testing.T, a, b, c []byte) {
+		args, err := lire(string(AppendCommand(nil, [][]byte{a, b, c})))
+		if err != nil || len(args) != 3 || !bytes.Equal(args[0], a) || !bytes.Equal(args[1], b) || !bytes.Equal(args[2], c) {
+			t.Fatalf("relu %q (%v), attendu %q %q %q", args, err, a, b, c)
+		}
+	})
+}

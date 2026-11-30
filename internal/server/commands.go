@@ -33,12 +33,13 @@ var commands = map[string]command{
 	"INCRBY": {arity: 3, run: incrby},
 	"KEYS":   {arity: 2, run: keys},
 	// V0.3 : l'expiration (expire.go).
-	"EXPIRE":  {arity: -3, run: expireCmd(1000)},
-	"PEXPIRE": {arity: -3, run: expireCmd(1)},
-	"TTL":     {arity: 2, run: ttl},
-	"PTTL":    {arity: 2, run: pttl},
-	"PERSIST": {arity: 2, run: persist},
-	"DBSIZE":  {arity: 1, run: dbsize},
+	"EXPIRE":    {arity: -3, run: expireCmd(1000)},
+	"PEXPIRE":   {arity: -3, run: expireCmd(1)},
+	"PEXPIREAT": {arity: -3, run: pexpireat},
+	"TTL":       {arity: 2, run: ttl},
+	"PTTL":      {arity: 2, run: pttl},
+	"PERSIST":   {arity: 2, run: persist},
+	"DBSIZE":    {arity: 1, run: dbsize},
 	// V0.4 : la mémoire (memory.go).
 	"INFO": {arity: -1, run: info},
 }
