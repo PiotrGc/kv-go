@@ -178,6 +178,7 @@ type deadlineConn struct {
 	timeout time.Duration
 }
 
+// Write relance le délai d'écriture, puis envoie p.
 func (d *deadlineConn) Write(p []byte) (int, error) {
 	d.SetWriteDeadline(time.Now().Add(d.timeout))
 	return d.Conn.Write(p)
@@ -205,6 +206,7 @@ func (s *Server) untrack(conn net.Conn) {
 	s.wg.Done()
 }
 
+// isClosing dit si Shutdown a commencé (lecture protégée par le verrou).
 func (s *Server) isClosing() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -262,6 +264,7 @@ func lingeringClose(conn net.Conn) {
 	io.Copy(io.Discard, io.LimitReader(conn, 256<<10))
 }
 
+// logf écrit une ligne de journal avec s.Logf, ou log.Printf si aucun n'est fourni.
 func (s *Server) logf(format string, args ...any) {
 	if s.Logf != nil {
 		s.Logf(format, args...)

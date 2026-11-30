@@ -1,28 +1,157 @@
 # kv-go
 
-Un serveur clé-valeur en mémoire écrit en Go, compatible avec le protocole de Redis (RESP). Il est écrit directement sur une socket TCP, sans aucune librairie Redis, pour comprendre ce qu'il y a dessous : le parsing du protocole, les clients concurrents, l'expiration des clés et la persistance sur disque.
+Un serveur clé-valeur en mémoire écrit en Go, **compatible avec le protocole de Redis (RESP)** : `redis-cli`, `redis-benchmark` et les bibliothèques clientes de Redis lui parlent comme au vrai Redis. Il est écrit directement sur une socket TCP, sans aucune librairie Redis, pour comprendre ce qu'il y a dessous : le parsing du protocole, les clients concurrents, l'expiration des clés, la limite de mémoire et la persistance sur disque.
+
+Bibliothèque standard uniquement, sans aucune dépendance externe.
 
 Projet d'apprentissage. Il n'est pas affilié à Redis : « Redis » est une marque de Redis Ltd.
 
-## État
-- [x] **V0.0** : le parser RESP2 (lecture des commandes, écriture des 5 types de réponse), avec des limites de taille, des refus stricts et du fuzzing
-- [x] **V0.1** : serveur TCP (une goroutine par client, limite de clients, délais, arrêt propre sur Ctrl+C), PING et ECHO, pipelining, erreurs au mot près de Redis. Testé avec le vrai `redis-cli` et `redis-benchmark` : 49 000 PING/s, 707 000 avec un pipeline de 16
-- [x] **V0.2** : SET, GET, DEL, EXISTS, INCR, DECR, INCRBY et KEYS (motifs `*`, `?`, `[a-c]` comme Redis), dans un store protégé par un `sync.RWMutex`. 100 clients × 1000 INCR donnent exactement 100 000. `redis-benchmark` : ~42 000 SET ou GET/s, ~480 000 à 590 000 avec un pipeline de 16
-- [x] **V0.3** : expiration des clés. SET avec EX, PX, NX et XX, puis EXPIRE, PEXPIRE, TTL, PTTL, PERSIST et DBSIZE. Une clé expirée n'existe plus pour aucune commande (expiration paresseuse), et le ménage actif reprend l'algorithme de Redis (20 clés tirées, 10 fois par seconde). 100 000 clés jamais relues sont effacées en moins de 2 s
-- [x] **V0.4** : limite de mémoire (`-maxmemory`, 256 Mo par défaut, unités de Redis : `kb`, `mb`, `gb`). Au-delà, les écritures reçoivent `-OOM …` comme la politique `noeviction` de Redis, et les lectures et suppressions continuent. `INFO memory` affiche `used_memory`. Un client qui ne lit pas ses réponses ne bloque que lui-même
-- [x] **V0.5** : persistance AOF. Chaque écriture est ajoutée à `appendonly.aof` (au format RESP), sous le verrou du store, donc dans l'ordre réel. Les échéances sont écrites en heure absolue (`PEXPIREAT`), et les clés expirées sous la forme d'un `DEL`. Le journal est rejoué au démarrage « temps arrêté », comme Redis, et une dernière commande coupée par un crash est retirée. `-appendfsync` : `always` (~900 SET/s), `everysec` (~32 000 SET/s, par défaut) ou `no`
-- [ ] V1.0 : benchmark face à Redis et release
-
 ## Lancer
+
+Il faut Go 1.27 ou plus récent.
+
 ```sh
-go run ./cmd/kv-go              # écoute sur 127.0.0.1:6380 (6380 pour ne pas gêner un vrai Redis)
-go run ./cmd/kv-go -maxmemory 64mb
-go run ./cmd/kv-go -appendfsync always   # ou -appendonly=false pour tout garder en mémoire seulement
-redis-cli -p 6380 PING          # depuis un autre terminal
+go build -o kv-go ./cmd/kv-go
+./kv-go                              # écoute sur 127.0.0.1:6380
+redis-cli -p 6380 SET salut monde EX 60
+redis-cli -p 6380 GET salut
 ```
+
+| Option | Défaut | Rôle |
+|---|---|---|
+| `-port` | `6380` | port d'écoute (6380 et non 6379, pour ne jamais gêner un vrai Redis) |
+| `-maxmemory` | `256mb` | limite des données (`kb`, `mb`, `gb` ; `0` = sans limite) |
+| `-appendonly` | `true` | garder les données dans un journal, rejoué au démarrage |
+| `-appendfilename` | `appendonly.aof` | fichier du journal |
+| `-appendfsync` | `everysec` | écriture sur le disque : `always`, `everysec` ou `no` |
+| `-max-clients` | `1000` | clients connectés en même temps |
+
+Ctrl+C arrête le serveur proprement : plus de nouveaux clients, les commandes en cours finissent, et le journal reçoit un dernier `fsync`.
+
+## Commandes
+
+| Groupe | Commandes |
+|---|---|
+| Connexion | `PING`, `ECHO` |
+| Chaînes | `SET` (avec `EX`, `PX`, `NX`, `XX`), `GET`, `DEL`, `EXISTS`, `INCR`, `DECR`, `INCRBY`, `KEYS` (motifs `*`, `?`, `[a-c]`, `[^e]`, `\x`) |
+| Expiration | `EXPIRE`, `PEXPIRE`, `PEXPIREAT`, `TTL`, `PTTL`, `PERSIST` |
+| Serveur | `DBSIZE`, `INFO` (section mémoire) |
+
+Les réponses et les messages d'erreur reprennent ceux de Redis 7 au mot près (`ERR wrong number of arguments for 'get' command`, `-OOM command not allowed when used memory > 'maxmemory'.`…).
+
+## Architecture
+
+```
+  client (redis-cli, redis-benchmark, une app)
+     │  octets TCP
+     ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│ internal/server   boucle Accept → une goroutine par client           │
+│                   (limite de clients, recover, arrêt propre)         │
+│   handleConn :    attendre sans délai (connexion longue)             │
+│                   → lire une commande (délai de 10 s une fois        │
+│                     commencée) → l'exécuter → répondre               │
+│                   réponses groupées tant que d'autres commandes      │
+│                   attendent (pipelining)                             │
+└───────┬──────────────────────────────────────────────┬───────────────┘
+        ▼                                              ▼
+┌───────────────────────────┐      ┌──────────────────────────────────┐
+│ internal/resp             │      │ commandes (internal/server)      │
+│ ReadCommand : *n $len …   │      │ table nom → arité + fonction     │
+│ limites 1024 args, 8 Mio  │      │ SET, GET, INCR, EXPIRE, INFO…    │
+│ Write… : + - : $ *        │      └───────────────┬──────────────────┘
+└───────────────────────────┘                      ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│ internal/store   map clé → valeur, sous un sync.RWMutex              │
+│   • expiration paresseuse (une clé échue n'existe plus)              │
+│   • ménage actif : 20 clés tirées, 10 fois par seconde               │
+│   • compteur d'octets et refus OOM au-delà de maxmemory              │
+│   • OnWrite : chaque écriture, sous le verrou, vers le journal       │
+└───────────────────────────────┬──────────────────────────────────────┘
+                                ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│ internal/aof   appendonly.aof : SET, PEXPIREAT, INCRBY, DEL… en RESP │
+│                fsync always / everysec / no ; rejeu au démarrage     │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+| Paquet | Rôle |
+|---|---|
+| `cmd/kv-go` | les options, le rejeu du journal, la socket, l'arrêt sur Ctrl+C |
+| `internal/resp` | le protocole : lire une commande, écrire les 5 types de réponse |
+| `internal/server` | les connexions, et la table des commandes |
+| `internal/store` | les données : valeurs, échéances, compteur de mémoire |
+| `internal/aof` | le journal : écrire, relire, réparer une fin coupée |
+
+## Choix techniques
+
+- **Une goroutine par client, et un verrou partagé.** Redis n'a qu'un seul fil d'exécution et ne bloque jamais. Ici, chaque client a sa goroutine, et les données sont protégées par un `sync.RWMutex` : les GET passent en parallèle, les écritures une par une. INCR lit, ajoute et écrit **sous le même verrou** : 100 clients × 1000 INCR donnent exactement 100 000.
+- **Pas de délai d'inactivité.** Un client Redis (souvent un pool de connexions) garde sa connexion pendant des heures. Le délai de lecture ne démarre qu'au premier octet d'une commande, contre une commande commencée et jamais finie.
+- **Pipelining.** Tant que d'autres commandes attendent dans le tampon de lecture, les réponses s'accumulent, puis elles partent ensemble. Le débit passe ainsi de ~49 000 à ~707 000 PING/s avec 16 commandes par envoi.
+- **Les valeurs ne sont jamais modifiées sur place**, seulement remplacées. Un GET peut donc envoyer sa valeur après avoir rendu le verrou.
+- **Expiration à la Redis** : paresseuse (exacte, mais ne voit que ce qu'on touche) et active, par échantillons de 20 clés. On recommence aussitôt si plus d'un quart avaient expiré.
+- **Limite de mémoire de type `noeviction`.** Une écriture qui ferait dépasser `maxmemory` est refusée. Les lectures et les suppressions continuent.
+- **Journal AOF écrit sous le verrou du store**, donc dans l'ordre exact des écritures. Il contient l'*effet* de chaque commande sous une forme rejouable à tout moment : les échéances en heure absolue (`PEXPIREAT`), et les expirations sous la forme d'un `DEL`. Le rejeu se fait « temps arrêté », comme Redis pendant le chargement.
+- **Le parser compte des octets, pas des caractères**, et ne réserve jamais d'un coup la taille annoncée par le client.
+
+## Benchmark
+
+Mesures du 30/11/2026, sur un Windows 11 à 12 cœurs, avec `redis-benchmark` (50 clients).
+
+**kv-go seul**, lancé sous Windows, `redis-benchmark` dans WSL 1 :
+
+| Test | kv-go |
+|---|---|
+| `PING` | 49 400/s |
+| `PING`, pipeline de 16 | 707 000/s |
+| `SET` / `GET` | ~41 500 / ~43 500/s |
+| `SET` / `GET`, pipeline de 16 | 483 000 / 589 000/s |
+| `SET`, `appendfsync always` | 936/s |
+| `SET`, `appendfsync everysec` | 32 000/s |
+
+**Face au vrai Redis.** Les deux serveurs tournent sous Linux dans WSL 1, l'un après l'autre, avec le même `redis-benchmark`. Le tableau donne le meilleur de 2 passages : d'un passage à l'autre, les chiffres varient jusqu'à 30 %.
+
+| Test | kv-go | Redis 8.0.5 | Redis / kv-go |
+|---|---|---|---|
+| `PING` | 40 700/s | 41 400/s | ≈ 1 |
+| `SET` / `GET` | 36 900 / 35 800/s | 39 100 / 40 300/s | ≈ 1,1 |
+| `SET` / `GET`, pipeline de 16 | 205 000 / 337 000/s | 518 000 / 477 000/s | 2,5 / 1,4 |
+| `SET`, `appendfsync everysec` | 41 200/s | 40 500/s | ≈ 1 |
+| `SET`, `everysec`, pipeline de 16 | 74 500/s | 411 500/s | 5,5 |
+
+Ce que ça montre :
+- **Sans pipelining, égalité.** Chaque client attend sa réponse avant d'envoyer la commande suivante : on mesure surtout l'aller-retour réseau, pas le serveur.
+- **Avec pipelining, Redis gagne.** Le serveur devient le goulot d'étranglement. Pour `SET`, les 50 goroutines de kv-go se disputent le verrou exclusif du store, alors que Redis exécute tout sur un seul fil d'exécution, sans verrou. Pour `GET`, l'écart est plus faible (×1,4), car les lectures partagent le verrou (`RLock`).
+- **Avec le journal, l'écart monte à ×5,5.** kv-go fait un appel système `write` par commande, sous le verrou du store. Redis accumule les écritures dans un tampon et l'écrit une seule fois par tour de sa boucle d'événements. Sous WSL 1, chaque appel système coûte cher. La piste d'amélioration : écrire le journal par lots.
+
+## Sécurité et limites
+
+- **Écoute sur `127.0.0.1` seulement, sans mot de passe** (pas de `AUTH`). Ne pas l'ouvrir au réseau tel quel.
+- **La mémoire des commandes en cours de lecture n'est pas comptée** dans `maxmemory` : au pire 1000 clients × 16 Mio. C'est à régler avant toute ouverture au réseau.
+- **Le journal ne fait que grossir** : il n'y a pas de réécriture (`BGREWRITEAOF`).
+- **Une erreur d'écriture du journal** (disque plein) n'arrête pas les écritures (Redis répond `MISCONF`).
+- **Pas de** listes, hashes, ensembles, pub/sub, transactions, Lua, réplication ni RESP3.
 
 ## Tests
+
 ```sh
-go test -race ./...                                       # -race demande cgo (gcc) sur Windows
+go test -race ./...                                           # -race demande cgo (gcc) sur Windows
 go test -fuzz=FuzzReadCommand -fuzztime=60s ./internal/resp/
 ```
+
+Près de 180 tests, qui couvrent :
+- des tests en table pour le parser, et des tests d'intégration sur une vraie socket, avec les réponses vérifiées octet par octet ;
+- une fausse horloge pour l'expiration ;
+- des redémarrages simulés pour le journal, y compris 50 clients en parallèle ;
+- trois cibles de fuzzing.
+
+Chaque règle importante a été vérifiée **par mutation** (on casse le code exprès, et un test doit échouer) : 90 mutations, toutes détectées. Chaque version a aussi été testée à la main avec le vrai `redis-cli`.
+
+## Historique
+- **V0.0** : le parser RESP2, avec limites, refus stricts et fuzzing
+- **V0.1** : serveur TCP, PING et ECHO, pipelining, erreurs de Redis au mot près
+- **V0.2** : SET, GET, DEL, EXISTS, INCR, DECR, INCRBY et KEYS, avec un store sous `sync.RWMutex`
+- **V0.3** : expiration paresseuse et active, SET EX/PX/NX/XX, EXPIRE, TTL, PERSIST
+- **V0.4** : limite de mémoire (`-maxmemory`, erreur OOM, `INFO memory`)
+- **V0.5** : persistance AOF (journal, rejeu, réparation d'une fin coupée, `appendfsync`)
+- **V1.0** : README, benchmark face à Redis

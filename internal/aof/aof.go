@@ -168,6 +168,7 @@ type countingReader struct {
 	n int64
 }
 
+// Read lit dans le fichier et ajoute le nombre d'octets lus au compteur.
 func (c *countingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.n += int64(n)

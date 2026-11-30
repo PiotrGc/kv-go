@@ -34,8 +34,10 @@ const (
 // qu'affichent les clients Redis.
 type ProtocolError struct{ Msg string }
 
+// Error rend le message tel que Redis l'écrit : « Protocol error: … ».
 func (e *ProtocolError) Error() string { return "Protocol error: " + e.Msg }
 
+// protoErr fabrique une *ProtocolError (raccourci pour les nombreux refus du parser).
 func protoErr(msg string) error { return &ProtocolError{msg} }
 
 // NewReader enveloppe la connexion dans un lecteur avec tampon (16 Kio, comme Redis).

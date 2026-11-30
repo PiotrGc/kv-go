@@ -24,6 +24,7 @@ import (
 // shutdownTimeout : le temps laissé aux commandes en cours pour finir après Ctrl+C.
 const shutdownTimeout = 5 * time.Second
 
+// main lit les options, rejoue le journal, ouvre la socket et attend Ctrl+C.
 func main() {
 	// 6380 et non 6379 (le port de Redis) : on ne se bat jamais avec un vrai Redis lancé à côté.
 	port := flag.Int("port", 6380, "port d'écoute (1 à 65535)")

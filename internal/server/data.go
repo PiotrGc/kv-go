@@ -32,8 +32,10 @@ func exists(db *store.Store, w *bufio.Writer, args [][]byte) {
 	resp.WriteInt(w, int64(db.Exists(keyNames(args[1:])...)))
 }
 
-// incr, decr et incrby passent tous par incrBy, qui écrit la réponse ou l'erreur.
+// incr : INCR clé, c'est-à-dire INCRBY clé 1. INCR, DECR et INCRBY passent tous par incrBy.
 func incr(db *store.Store, w *bufio.Writer, args [][]byte) { incrBy(db, w, args[1], 1) }
+
+// decr : DECR clé, c'est-à-dire INCRBY clé -1.
 func decr(db *store.Store, w *bufio.Writer, args [][]byte) { incrBy(db, w, args[1], -1) }
 
 // incrby : INCRBY clé n. Le pas n doit être un entier au format strict de Redis.
@@ -46,6 +48,7 @@ func incrby(db *store.Store, w *bufio.Writer, args [][]byte) {
 	incrBy(db, w, args[1], delta)
 }
 
+// incrBy fait l'incrément dans le store et écrit la réponse, ou l'erreur de Redis qui correspond.
 func incrBy(db *store.Store, w *bufio.Writer, key []byte, delta int64) {
 	n, err := db.IncrBy(string(key), delta)
 	// errors.Is : chaque erreur du store a son message. OOM a son propre préfixe chez Redis.
