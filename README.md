@@ -20,13 +20,24 @@ redis-cli -p 6380 GET salut
 | Option | Défaut | Rôle |
 |---|---|---|
 | `-port` | `6380` | port d'écoute (6380 et non 6379, pour ne jamais gêner un vrai Redis) |
+| `-bind` | `127.0.0.1` | adresse IP d'écoute. `0.0.0.0` seulement dans un conteneur : il n'y a pas de mot de passe |
 | `-maxmemory` | `256mb` | limite des données (`kb`, `mb`, `gb` ; `0` = sans limite) |
 | `-appendonly` | `true` | garder les données dans un journal, rejoué au démarrage |
 | `-appendfilename` | `appendonly.aof` | fichier du journal |
 | `-appendfsync` | `everysec` | écriture sur le disque : `always`, `everysec` ou `no` |
 | `-max-clients` | `1000` | clients connectés en même temps |
 
-Ctrl+C arrête le serveur proprement : plus de nouveaux clients, les commandes en cours finissent, et le journal reçoit un dernier `fsync`.
+Ctrl+C (ou SIGTERM, le signal de `docker stop`) arrête le serveur proprement : plus de nouveaux clients, les commandes en cours finissent, et le journal reçoit un dernier `fsync`.
+
+### Avec Docker
+L'image part de `scratch` : elle ne contient que le binaire et le dossier du journal (`/data`), et elle tourne avec l'utilisateur `nobody` (65534). La CI la publie sur GHCR à chaque tag `v*`.
+
+```sh
+docker run -d -p 127.0.0.1:6380:6380 --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -v kv-go-data:/data ghcr.io/piotrgc/kv-go:v1.1
+```
+
+Le journal vit dans le volume `kv-go-data` : il survit à la suppression du conteneur. **Publier le port sur `127.0.0.1` seulement** : kv-go n'a pas de mot de passe. `scripts/test-image.sh` vérifie tout ça sur une image construite, y compris l'arrêt propre et le rejeu dans un conteneur neuf.
 
 ## Commandes
 
@@ -126,7 +137,7 @@ Ce que ça montre :
 
 ## Sécurité et limites
 
-- **Écoute sur `127.0.0.1` seulement, sans mot de passe** (pas de `AUTH`). Ne pas l'ouvrir au réseau tel quel.
+- **Écoute sur `127.0.0.1` par défaut, sans mot de passe** (pas de `AUTH`). Ne pas l'ouvrir au réseau tel quel : `-bind 0.0.0.0` est fait pour l'intérieur d'un conteneur, dont le port n'est publié que sur `127.0.0.1`.
 - **La mémoire des commandes en cours de lecture n'est pas comptée** dans `maxmemory` : au pire 1000 clients × 16 Mio. C'est à régler avant toute ouverture au réseau.
 - **Le journal ne fait que grossir** : il n'y a pas de réécriture (`BGREWRITEAOF`).
 - **Une erreur d'écriture du journal** (disque plein) n'arrête pas les écritures (Redis répond `MISCONF`).
@@ -155,3 +166,4 @@ Chaque règle importante a été vérifiée **par mutation** (on casse le code e
 - **V0.4** : limite de mémoire (`-maxmemory`, erreur OOM, `INFO memory`)
 - **V0.5** : persistance AOF (journal, rejeu, réparation d'une fin coupée, `appendfsync`)
 - **V1.0** : README, benchmark face à Redis
+- **V1.1** : `-bind`, arrêt propre sur SIGTERM, l'image Docker `scratch` et la CI (tests sous Linux, image testée, publication sur GHCR)

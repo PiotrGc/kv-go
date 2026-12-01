@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/PiotrGc/kv-go/internal/aof"
@@ -28,6 +29,7 @@ const shutdownTimeout = 5 * time.Second
 func main() {
 	// 6380 et non 6379 (le port de Redis) : on ne se bat jamais avec un vrai Redis lancé à côté.
 	port := flag.Int("port", 6380, "port d'écoute (1 à 65535)")
+	bind := flag.String("bind", "127.0.0.1", "adresse IP d'écoute (0.0.0.0 = toutes les interfaces, seulement dans un conteneur : il n'y a pas de mot de passe)")
 	maxClients := flag.Int("max-clients", server.DefaultMaxClients, "nombre maximum de clients connectés")
 	maxMemory := flag.String("maxmemory", "256mb", "limite de mémoire des données (ex. 512kb, 256mb, 1gb ; 0 = sans limite)")
 	appendOnly := flag.Bool("appendonly", true, "garder les données dans un journal, rejoué au démarrage")
@@ -47,6 +49,10 @@ func main() {
 	}
 	if *maxClients < 1 {
 		log.Fatalf("max-clients invalide : %d", *maxClients)
+	}
+	addr, err := listenAddr(*bind, *port)
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	db := store.New()
@@ -76,9 +82,10 @@ func main() {
 		db.OnWrite = journal.Append
 	}
 
-	// 127.0.0.1 seulement : joignable depuis ce PC, jamais depuis le réseau. Sans mot de passe,
-	// n'importe quel appareil du Wi-Fi pourrait sinon lire et écrire les données.
-	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(*port))
+	// Par défaut 127.0.0.1 : joignable depuis ce PC, jamais depuis le réseau. Sans mot de passe,
+	// n'importe quel appareil du Wi-Fi pourrait sinon lire et écrire les données. Dans un conteneur,
+	// -bind 0.0.0.0 est nécessaire (127.0.0.1 y désigne le conteneur lui-même), et c'est la publication
+	// du port (-p 127.0.0.1:6380:6380) qui garde l'accès sur la machine.
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Fatalf("impossible d'écouter sur %s : %v", addr, err)
@@ -88,8 +95,11 @@ func main() {
 
 	srv := &server.Server{DB: db, MaxClients: *maxClients}
 
-	// signal.NotifyContext rend un contexte annulé quand le programme reçoit Ctrl+C (os.Interrupt).
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	// signal.NotifyContext rend un contexte annulé quand le programme reçoit Ctrl+C (os.Interrupt) ou
+	// SIGTERM, le signal de `docker stop` et de systemd. Dans un conteneur, kv-go est le processus n°1 :
+	// le noyau ignore pour lui les signaux qu'il n'écoute pas. Sans SIGTERM ici, `docker stop` attendrait
+	// 10 s puis le tuerait net, sans arrêt propre ni dernier fsync du journal.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	// Serve tourne dans une goroutine. Le channel errc rapporte sa fin.
@@ -111,6 +121,16 @@ func main() {
 		}
 		log.Print("arrêt propre terminé")
 	}
+}
+
+// listenAddr rend l'adresse d'écoute « IP:port ». bind doit être une adresse IP : un nom comme
+// « localhost » est refusé, car selon la machine il peut désigner une autre adresse que celle qu'on croit.
+func listenAddr(bind string, port int) (string, error) {
+	if net.ParseIP(bind) == nil {
+		return "", fmt.Errorf("-bind invalide %q : il faut une adresse IP (ex. 127.0.0.1 ou 0.0.0.0)", bind)
+	}
+	// JoinHostPort met une adresse IPv6 entre crochets : « [::1]:6380 ».
+	return net.JoinHostPort(bind, strconv.Itoa(port)), nil
 }
 
 // units : les suffixes de taille de Redis (fonction memtoull). Attention : « k » vaut 1000 et

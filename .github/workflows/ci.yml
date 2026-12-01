@@ -1,0 +1,82 @@
+# Intégration continue de kv-go.
+#   - À chaque push et pull request : go vet, les tests avec -race, puis la construction de l'image Docker
+#     et ses tests (scripts/test-image.sh). Rien n'est publié.
+#   - Sur un tag « v* » (ex. v1.1) : en plus, l'image est publiée sur GHCR, ghcr.io/piotrgc/kv-go,
+#     avec deux tags : la version (v1.1) et le commit (sha-abc1234).
+# Les actions sont épinglées par leur SHA de commit (un tag comme « v5 » peut être déplacé par quelqu'un
+# qui pirate le dépôt de l'action) ; la version lisible est en commentaire.
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+
+# Par défaut, chaque job ne peut que LIRE le dépôt. Seul le job qui publie reçoit plus.
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # le jeton n'a pas à rester dans .git/config après le clone
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod # la version de Go vient de go.mod : une seule source de vérité
+      - run: go vet ./...
+      # -race demande cgo, donc gcc : présent sur les runners Ubuntu (contrairement à mon Windows).
+      - run: go test -race ./...
+
+  image:
+    needs: test # pas d'image si un test échoue
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write # publier sur GHCR ; le jeton n'est utilisé que sur un tag
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Buildx : le constructeur d'images moderne de Docker (cache, build-push-action).
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Les tags et les labels de l'image. Le label org.opencontainers.image.source (le dépôt) est ajouté
+      # tout seul : c'est lui qui relie le paquet GHCR à ce dépôt.
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/piotrgc/kv-go # en minuscules : GHCR refuse les majuscules
+          tags: |
+            type=ref,event=tag
+            type=sha
+
+      # 1. Construire l'image et la charger dans le Docker local du runner, sans la publier.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: kv-go:test
+          labels: ${{ steps.meta.outputs.labels }}
+
+      # 2. La tester pour de vrai : taille, utilisateur, lecture seule, RESP, arrêt propre, volume…
+      - run: bash scripts/test-image.sh kv-go:test
+
+      # 3. Seulement sur un tag v* : se connecter à GHCR et publier la même image.
+      #    GITHUB_TOKEN est créé par GitHub pour ce job et expire avec lui : aucun secret à gérer.
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
