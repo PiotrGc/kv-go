@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/PiotrGc/kv-go/internal/metrics"
 )
 
 // Les erreurs de IncrBy. Le serveur les traduit en messages de Redis.
@@ -43,6 +45,10 @@ type Store struct {
 	// SET, PEXPIREAT (échéance absolue), INCRBY, PERSIST, DEL. Il est appelé SOUS LE VERROU, donc dans
 	// l'ordre exact des écritures. nil = pas de journal. À régler avant toute utilisation.
 	OnWrite func(args [][]byte)
+	// Expired et OOMRejections : les compteurs des clés expirées supprimées et des écritures refusées
+	// (V1.2). nil = aucune mesure. À régler avant toute utilisation.
+	Expired       *metrics.Counter
+	OOMRejections *metrics.Counter
 
 	// sync.RWMutex : plusieurs lecteurs à la fois (RLock), ou un seul écrivain (Lock).
 	mu      sync.RWMutex
@@ -80,6 +86,9 @@ func (s *Store) purge(key string, now int64) bool {
 	if s.alive(key, now) {
 		return true
 	}
+	if _, ok := s.data[key]; ok {
+		s.Expired.Inc() // la clé existait : elle vient d'expirer
+	}
 	s.remove(key)
 	return false
 }
@@ -109,6 +118,7 @@ func (s *Store) log(args ...[]byte) {
 func (s *Store) put(key string, value []byte) error {
 	oldSize, newSize := s.sizeOf(key), entrySize(key, value)
 	if !s.fits(oldSize, newSize) {
+		s.OOMRejections.Inc()
 		return ErrOOM
 	}
 	s.used += newSize - oldSize

@@ -54,6 +54,7 @@ func (s *Store) expireCycle() {
 			checked++
 			if at <= now {
 				s.remove(k)
+				s.Expired.Inc()
 				expired++
 			}
 		}

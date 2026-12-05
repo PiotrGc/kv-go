@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/PiotrGc/kv-go/internal/aof"
+	"github.com/PiotrGc/kv-go/internal/metrics"
 	"github.com/PiotrGc/kv-go/internal/server"
 	"github.com/PiotrGc/kv-go/internal/store"
 )
@@ -35,6 +36,7 @@ func main() {
 	appendOnly := flag.Bool("appendonly", true, "garder les données dans un journal, rejoué au démarrage")
 	appendFile := flag.String("appendfilename", "appendonly.aof", "fichier du journal")
 	appendFsync := flag.String("appendfsync", "everysec", "écriture sur le disque : always, everysec ou no")
+	metricsAddr := flag.String("metrics-addr", "", "adresse de la page /metrics pour Prometheus (ex. :9121 dans un conteneur) ; vide = désactivée. Sans mot de passe : ce port ne doit jamais être publié")
 	flag.Parse()
 	limit, err := parseSize(*maxMemory)
 	if err != nil {
@@ -95,6 +97,28 @@ func main() {
 
 	srv := &server.Server{DB: db, MaxClients: *maxClients}
 
+	// Les métriques, seulement avec -metrics-addr, et APRÈS le rejeu du journal : les commandes rejouées
+	// ne sont pas des commandes de clients, et le rejeu peut changer db.MaxMemory. Sans l'option,
+	// srv.Metrics reste nil : rien n'est mesuré ni ouvert.
+	var msrv *metrics.Server // le serveur de la page /metrics, nil sans -metrics-addr
+	if *metricsAddr != "" {
+		reg := metrics.NewRegistry()
+		reg.RegisterRuntime()
+		srv.Metrics = server.NewMetrics(reg, db)
+		mln, err := net.Listen("tcp", *metricsAddr)
+		if err != nil {
+			log.Fatalf("impossible d'écouter sur %s pour les métriques : %v", *metricsAddr, err)
+		}
+		// Un mini serveur HTTP écrit à la main (internal/metrics/http.go) : il ne sert que GET /metrics.
+		msrv = &metrics.Server{Registry: reg}
+		go func() {
+			if err := msrv.Serve(mln); err != nil {
+				log.Printf("serveur des métriques : %v", err)
+			}
+		}()
+		log.Printf("métriques pour Prometheus : http://%s/metrics (sans mot de passe : port à ne jamais publier)", mln.Addr())
+	}
+
 	// signal.NotifyContext rend un contexte annulé quand le programme reçoit Ctrl+C (os.Interrupt) ou
 	// SIGTERM, le signal de `docker stop` et de systemd. Dans un conteneur, kv-go est le processus n°1 :
 	// le noyau ignore pour lui les signaux qu'il n'écoute pas. Sans SIGTERM ici, `docker stop` attendrait
@@ -115,6 +139,9 @@ func main() {
 		log.Printf("arrêt demandé : on laisse %v aux commandes en cours", shutdownTimeout)
 		sctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
+		if msrv != nil {
+			msrv.Shutdown(sctx) // une page de mesures en cours d'envoi n'a rien d'important : pas de message
+		}
 		if err := srv.Shutdown(sctx); err != nil {
 			log.Printf("arrêt forcé : %v", err)
 			return

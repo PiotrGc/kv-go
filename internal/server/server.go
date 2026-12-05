@@ -46,6 +46,8 @@ type Server struct {
 	WriteTimeout time.Duration
 	// Logf écrit une ligne de journal. nil = log.Printf.
 	Logf func(format string, args ...any)
+	// Metrics : les compteurs de commandes et de clients (voir metrics.go). nil = aucune mesure.
+	Metrics *Metrics
 
 	// État interne, protégé par mu (un verrou qu'une seule goroutine peut tenir à la fois).
 	mu      sync.Mutex
@@ -98,6 +100,7 @@ func (s *Server) Serve(ln net.Listener) error {
 			conn.SetWriteDeadline(time.Now().Add(time.Second))
 			io.WriteString(conn, "-ERR max number of clients reached\r\n")
 			conn.Close()
+			s.Metrics.refus()
 			continue
 		}
 		if !s.track(conn) {
@@ -107,7 +110,9 @@ func (s *Server) Serve(ln net.Listener) error {
 		}
 		// go : handleConn tourne en parallèle, et la boucle retourne tout de suite à Accept.
 		go func() {
+			s.Metrics.connexion(+1)
 			defer func() {
+				s.Metrics.connexion(-1)
 				s.untrack(conn)
 				<-sem // rend la place
 			}()
@@ -159,6 +164,7 @@ func (s *Server) handleConn(conn net.Conn) {
 			}
 			return // sinon : client parti en pleine commande, ou délai dépassé
 		}
+		s.Metrics.commande(args[0])
 		execute(s.DB, bw, args)
 
 		// Pipelining : si d'autres commandes sont déjà arrivées (Buffered > 0), on les traite avant

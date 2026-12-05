@@ -26,6 +26,7 @@ redis-cli -p 6380 GET salut
 | `-appendfilename` | `appendonly.aof` | fichier du journal |
 | `-appendfsync` | `everysec` | écriture sur le disque : `always`, `everysec` ou `no` |
 | `-max-clients` | `1000` | clients connectés en même temps |
+| `-metrics-addr` | vide (désactivée) | adresse de la page `/metrics` pour Prometheus (ex. `:9121` dans un conteneur). Sans mot de passe : ce port ne se publie jamais |
 
 Ctrl+C (ou SIGTERM, le signal de `docker stop`) arrête le serveur proprement : plus de nouveaux clients, les commandes en cours finissent, et le journal reçoit un dernier `fsync`.
 
@@ -34,7 +35,7 @@ L'image part de `scratch` : elle ne contient que le binaire et le dossier du jou
 
 ```sh
 docker run -d -p 127.0.0.1:6380:6380 --read-only --cap-drop ALL --security-opt no-new-privileges \
-  -v kv-go-data:/data ghcr.io/piotrgc/kv-go:v1.1
+  -v kv-go-data:/data ghcr.io/piotrgc/kv-go:v1.2
 ```
 
 Le journal vit dans le volume `kv-go-data` : il survit à la suppression du conteneur. **Publier le port sur `127.0.0.1` seulement** : kv-go n'a pas de mot de passe. `scripts/test-image.sh` vérifie tout ça sur une image construite, y compris l'arrêt propre et le rejeu dans un conteneur neuf.
@@ -49,6 +50,27 @@ Le journal vit dans le volume `kv-go-data` : il survit à la suppression du cont
 | Serveur | `DBSIZE`, `INFO` (section mémoire) |
 
 Les réponses et les messages d'erreur reprennent ceux de Redis 7 au mot près (`ERR wrong number of arguments for 'get' command`, `-OOM command not allowed when used memory > 'maxmemory'.`…).
+
+## Métriques
+
+Avec `-metrics-addr`, un second port sert `/metrics` au format texte de Prometheus. Tout est écrit à la main : les compteurs dans `internal/metrics/metrics.go` (pas de `client_golang`), et même le petit serveur HTTP qui sert la page (`internal/metrics/http.go`, sans `net/http`). Il ne sait répondre qu'à `GET` ou `HEAD /metrics`, une requête par connexion, avec un délai global de 5 s, 8 Kio au plus pour la ligne de requête et pour les en-têtes, et 16 connexions à la fois.
+
+| Métrique | Type | Ce qu'elle mesure |
+|---|---|---|
+| `kv_go_commands_total{command}` | compteur | commandes reçues des clients, par nom en minuscules |
+| `kv_go_clients_connected` | jauge | clients connectés |
+| `kv_go_clients_rejected_total` | compteur | clients refusés parce que `-max-clients` était atteint |
+| `kv_go_keys` | jauge | clés en mémoire (y compris les clés expirées pas encore supprimées) |
+| `kv_go_memory_used_bytes`, `kv_go_memory_max_bytes` | jauges | les octets comptés pour `maxmemory` (le `used_memory` de `INFO`) et la limite |
+| `kv_go_expired_keys_total` | compteur | clés supprimées parce qu'elles avaient expiré |
+| `kv_go_oom_rejections_total` | compteur | écritures refusées avec l'erreur OOM |
+| `process_start_time_seconds`, `go_goroutines`, `go_memstats_heap_alloc_bytes` | jauges | le processus |
+
+Aucune donnée du client n'entre dans une étiquette : ni clé, ni valeur, ni IP. Une commande inconnue compte dans `command="unknown"`, sans son nom : sinon, un client pourrait créer autant de séries qu'il le veut et faire tomber Prometheus. Les commandes rejouées depuis le journal au démarrage ne sont pas comptées : ce ne sont pas des commandes de clients.
+
+```sh
+docker run … ghcr.io/piotrgc/kv-go:v1.2 -bind 0.0.0.0 -appendfilename /data/appendonly.aof -metrics-addr :9121
+```
 
 ## Architecture
 
@@ -88,11 +110,12 @@ Les réponses et les messages d'erreur reprennent ceux de Redis 7 au mot près (
 
 | Paquet | Rôle |
 |---|---|
-| `cmd/kv-go` | les options, le rejeu du journal, la socket, l'arrêt sur Ctrl+C |
+| `cmd/kv-go` | les options, le rejeu du journal, la socket, les métriques, l'arrêt sur Ctrl+C |
 | `internal/resp` | le protocole : lire une commande, écrire les 5 types de réponse |
 | `internal/server` | les connexions, et la table des commandes |
 | `internal/store` | les données : valeurs, échéances, compteur de mémoire |
 | `internal/aof` | le journal : écrire, relire, réparer une fin coupée |
+| `internal/metrics` | les compteurs au format de Prometheus, et le mini serveur HTTP de `/metrics` |
 
 ## Choix techniques
 
@@ -138,6 +161,7 @@ Ce que ça montre :
 ## Sécurité et limites
 
 - **Écoute sur `127.0.0.1` par défaut, sans mot de passe** (pas de `AUTH`). Ne pas l'ouvrir au réseau tel quel : `-bind 0.0.0.0` est fait pour l'intérieur d'un conteneur, dont le port n'est publié que sur `127.0.0.1`.
+- **La page `/metrics` n'a pas de mot de passe non plus** : son port n'est jamais publié, seul Prometheus le lit, sur un réseau Docker interne.
 - **La mémoire des commandes en cours de lecture n'est pas comptée** dans `maxmemory` : au pire 1000 clients × 16 Mio. C'est à régler avant toute ouverture au réseau.
 - **Le journal ne fait que grossir** : il n'y a pas de réécriture (`BGREWRITEAOF`).
 - **Une erreur d'écriture du journal** (disque plein) n'arrête pas les écritures (Redis répond `MISCONF`).
@@ -150,13 +174,13 @@ go test -race ./...                                           # -race demande cg
 go test -fuzz=FuzzReadCommand -fuzztime=60s ./internal/resp/
 ```
 
-Près de 180 tests, qui couvrent :
+Plus de 210 tests, qui couvrent :
 - des tests en table pour le parser, et des tests d'intégration sur une vraie socket, avec les réponses vérifiées octet par octet ;
 - une fausse horloge pour l'expiration ;
 - des redémarrages simulés pour le journal, y compris 50 clients en parallèle ;
 - trois cibles de fuzzing.
 
-Chaque règle importante a été vérifiée **par mutation** (on casse le code exprès, et un test doit échouer) : 90 mutations, toutes détectées. Chaque version a aussi été testée à la main avec le vrai `redis-cli`.
+Chaque règle importante a été vérifiée **par mutation** (on casse le code exprès, et un test doit échouer) : 108 mutations, toutes détectées. Chaque version a aussi été testée à la main avec le vrai `redis-cli`.
 
 ## Historique
 - **V0.0** : le parser RESP2, avec limites, refus stricts et fuzzing
@@ -167,3 +191,4 @@ Chaque règle importante a été vérifiée **par mutation** (on casse le code e
 - **V0.5** : persistance AOF (journal, rejeu, réparation d'une fin coupée, `appendfsync`)
 - **V1.0** : README, benchmark face à Redis
 - **V1.1** : `-bind`, arrêt propre sur SIGTERM, l'image Docker `scratch` et la CI (tests sous Linux, image testée, publication sur GHCR)
+- **V1.2** : métriques Prometheus (`-metrics-addr`), avec un mini serveur HTTP écrit à la main
