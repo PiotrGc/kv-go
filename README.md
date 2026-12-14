@@ -25,29 +25,6 @@ flowchart LR
 - Rendre des données persistantes : le journal est écrit dans l'ordre des écritures, rejoué au démarrage, et une fin coupée se répare.
 - Comprendre un écart de performance. Face à Redis 8.0.5, c'est l'égalité sans pipelining, mais Redis va 5,5 fois plus vite avec le pipelining et le journal. kv-go fait un appel système `write` par commande, sous le verrou, alors que Redis les regroupe.
 
-Un serveur clé-valeur en Go que `redis-cli` et `redis-benchmark` prennent pour un vrai Redis : protocole RESP, expiration des clés, limite de mémoire et journal AOF, sans aucune dépendance.
-
-[![ci](https://github.com/PiotrGc/kv-go/actions/workflows/ci.yml/badge.svg)](https://github.com/PiotrGc/kv-go/actions/workflows/ci.yml)
-
-```mermaid
-flowchart LR
-  C["Client<br/>redis-cli, redis-benchmark"] -->|RESP sur TCP| S["internal/server<br/>une goroutine par client<br/>pipelining"]
-  S --> R["internal/resp<br/>lecture des commandes"]
-  R --> T["table des commandes<br/>SET, GET, INCR, EXPIRE…"]
-  T --> ST["internal/store<br/>map + sync.RWMutex<br/>expiration, maxmemory"]
-  ST -->|chaque écriture| AOF[("internal/aof<br/>appendonly.aof")]
-  AOF -.->|rejeu au démarrage| ST
-  S -.-> M["/metrics<br/>pour Prometheus"]
-```
-
-**Ce que j'ai appris**
-- Parser un protocole réseau sans bibliothèque, avec des limites contre les abus (1024 arguments, 8 Mio).
-- Partager des données entre clients concurrents avec un `sync.RWMutex`, et grouper les réponses (pipelining).
-- L'expiration des clés comme Redis : paresseuse, plus un ménage actif sur 20 clés tirées au hasard.
-- La persistance par journal, et le compromis du `fsync` (always, everysec, no) entre vitesse et perte de données.
-
----
-
 Un serveur clé-valeur en mémoire écrit en Go, **compatible avec le protocole de Redis (RESP)** : `redis-cli`, `redis-benchmark` et les bibliothèques clientes de Redis lui parlent comme au vrai Redis. Il est écrit directement sur une socket TCP, sans aucune librairie Redis, pour comprendre ce qu'il y a dessous : le parsing du protocole, les clients concurrents, l'expiration des clés, la limite de mémoire et la persistance sur disque.
 
 Bibliothèque standard uniquement, sans aucune dépendance externe.
