@@ -1,5 +1,30 @@
 # kv-go
 
+[![CI](https://github.com/PiotrGc/kv-go/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/PiotrGc/kv-go/actions/workflows/ci.yml)
+
+Un serveur clé-valeur en Go qui parle le protocole de Redis (RESP) : `redis-cli` et `redis-benchmark` s'y branchent comme sur un vrai Redis. Il gère l'expiration des clés, une limite de mémoire et un journal AOF, sans aucune dépendance.
+
+![Démo : SET, TTL et INCR avec redis-cli, redémarrage avec rejeu du journal, puis redis-benchmark](docs/demo.gif)
+
+Les chiffres de la démo viennent d'un conteneur Linux, pas de la machine du benchmark plus bas. L'avertissement de `redis-benchmark` est normal : kv-go n'a pas la commande `CONFIG`.
+
+```mermaid
+flowchart LR
+    client["Client (redis-cli, une app)"] -- "RESP sur TCP" --> server["internal/server<br/>une goroutine par client"]
+    server --> resp["internal/resp<br/>parser RESP"]
+    server --> cmds["table des commandes"]
+    cmds --> store["internal/store<br/>map + RWMutex<br/>expiration, maxmemory"]
+    store -- "chaque écriture" --> aof[("internal/aof<br/>appendonly.aof")]
+    aof -. "rejeu au démarrage" .-> store
+    server -.-> metrics["internal/metrics<br/>/metrics pour Prometheus"]
+```
+
+## Ce que j'ai appris
+- Implémenter un protocole qui existe déjà, au mot près, jusqu'aux messages d'erreur de Redis 7. Le parser est passé au fuzzing.
+- Partager des données entre goroutines avec un `sync.RWMutex`. INCR lit, ajoute et écrit sous le même verrou : 100 clients qui font 1000 INCR chacun donnent exactement 100 000.
+- Rendre des données persistantes : le journal est écrit dans l'ordre des écritures, rejoué au démarrage, et une fin coupée se répare.
+- Comprendre un écart de performance. Face à Redis 8.0.5, c'est l'égalité sans pipelining, mais Redis va 5,5 fois plus vite avec le pipelining et le journal. kv-go fait un appel système `write` par commande, sous le verrou, alors que Redis les regroupe.
+
 Un serveur clé-valeur en Go que `redis-cli` et `redis-benchmark` prennent pour un vrai Redis : protocole RESP, expiration des clés, limite de mémoire et journal AOF, sans aucune dépendance.
 
 [![ci](https://github.com/PiotrGc/kv-go/actions/workflows/ci.yml/badge.svg)](https://github.com/PiotrGc/kv-go/actions/workflows/ci.yml)
