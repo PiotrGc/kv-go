@@ -1,0 +1,2 @@
+# Vide exprès : sans ce fichier, Semgrep saute par défaut les fichiers de test (*_test.go).
+# Règle du projet : aucun fichier ni dossier exclu d'un scan.
