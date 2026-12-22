@@ -13,7 +13,7 @@ import (
 	"github.com/PiotrGc/kv-go/internal/metrics"
 )
 
-// Les erreurs de IncrBy. Le serveur les traduit en messages de Redis.
+// Les erreurs de IncrBy (plus ErrOOM et celles du journal). Le serveur les traduit en messages de Redis.
 var (
 	ErrNotInteger = errors.New("value is not an integer or out of range")
 	ErrOverflow   = errors.New("increment or decrement would overflow")
@@ -41,10 +41,11 @@ type Store struct {
 	Now func() time.Time
 	// MaxMemory : la limite en octets (voir memory.go). 0 = pas de limite. À régler avant toute utilisation.
 	MaxMemory int64
-	// OnWrite reçoit chaque écriture qui a changé quelque chose, sous une forme rejouable (V0.5) :
+	// OnWrite reçoit chaque écriture qui va changer quelque chose, sous une forme rejouable (V0.5) :
 	// SET, PEXPIREAT (échéance absolue), INCRBY, PERSIST, DEL. Il est appelé SOUS LE VERROU, donc dans
-	// l'ordre exact des écritures. nil = pas de journal. À régler avant toute utilisation.
-	OnWrite func(args [][]byte)
+	// l'ordre exact des écritures, et AVANT de modifier les données (V1.3) : s'il rend une erreur,
+	// l'écriture est refusée et rien ne change. nil = pas de journal. À régler avant toute utilisation.
+	OnWrite func(cmds ...[][]byte) error
 	// Expired et OOMRejections : les compteurs des clés expirées supprimées et des écritures refusées
 	// (V1.2). nil = aucune mesure. À régler avant toute utilisation.
 	Expired       *metrics.Counter
@@ -81,45 +82,63 @@ func (s *Store) alive(key string, now int64) bool {
 	return !has || at > now // Redis : expirée dès que l'échéance est atteinte (≤ maintenant)
 }
 
-// purge supprime key si elle a expiré, et dit si elle existe encore. Demande le verrou d'écriture.
-func (s *Store) purge(key string, now int64) bool {
+// purge supprime key si elle a expiré, et dit si elle existe encore. Rend l'erreur du journal si la
+// suppression n'a pas pu y être écrite. Demande le verrou d'écriture.
+func (s *Store) purge(key string, now int64) (bool, error) {
 	if s.alive(key, now) {
-		return true
+		return true, nil
 	}
-	if _, ok := s.data[key]; ok {
-		s.Expired.Inc() // la clé existait : elle vient d'expirer
+	if _, ok := s.data[key]; !ok {
+		return false, nil
 	}
-	s.remove(key)
-	return false
+	if err := s.remove(key); err != nil {
+		return false, err
+	}
+	s.Expired.Inc() // la clé existait : elle vient d'expirer
+	return false, nil
 }
 
-// remove supprime key et son échéance, rend ses octets au compteur, et écrit un DEL dans le journal.
+// remove écrit un DEL dans le journal, puis supprime les clés et leurs échéances et rend leurs octets
+// au compteur. Un seul DEL pour toutes : elles sont toutes supprimées, ou aucune si le journal rate.
+// Les clés doivent exister (une clé en double ne gêne pas).
 // C'est aussi le cas d'une clé effacée parce qu'elle a expiré (comme Redis) : sans ce DEL, un INCR
 // qui recrée la clé après son expiration serait mal rejoué. Demande le verrou d'écriture.
-func (s *Store) remove(key string) {
-	if _, ok := s.data[key]; !ok {
-		return
+func (s *Store) remove(keys ...string) error {
+	del := [][]byte{[]byte("DEL")}
+	for _, k := range keys {
+		del = append(del, []byte(k))
 	}
-	s.used -= s.sizeOf(key)
-	delete(s.data, key)
-	delete(s.expires, key)
-	s.log([]byte("DEL"), []byte(key))
+	if err := s.log(del); err != nil {
+		return err
+	}
+	for _, k := range keys {
+		s.used -= s.sizeOf(k)
+		delete(s.data, k)
+		delete(s.expires, k)
+	}
+	return nil
 }
 
-// log transmet une écriture à OnWrite, s'il y en a un. Demande le verrou d'écriture.
-func (s *Store) log(args ...[]byte) {
-	if s.OnWrite != nil {
-		s.OnWrite(args)
+// log transmet à OnWrite, s'il y en a un, les commandes d'une même écriture : toutes ou aucune.
+// Demande le verrou d'écriture.
+func (s *Store) log(cmds ...[][]byte) error {
+	if s.OnWrite == nil {
+		return nil
 	}
+	return s.OnWrite(cmds...)
 }
 
-// put stocke value sous key en tenant le compteur à jour, ou rend ErrOOM si ça dépasse la limite.
+// put écrit cmds dans le journal, puis stocke value sous key en tenant le compteur à jour. Rend ErrOOM
+// si ça dépasse la limite, ou l'erreur du journal : dans les deux cas, rien n'est modifié.
 // Demande le verrou d'écriture. C'est le seul endroit qui écrit dans s.data.
-func (s *Store) put(key string, value []byte) error {
+func (s *Store) put(key string, value []byte, cmds ...[][]byte) error {
 	oldSize, newSize := s.sizeOf(key), entrySize(key, value)
 	if !s.fits(oldSize, newSize) {
 		s.OOMRejections.Inc()
 		return ErrOOM
+	}
+	if err := s.log(cmds...); err != nil {
+		return err
 	}
 	s.used += newSize - oldSize
 	s.data[key] = value
@@ -137,49 +156,71 @@ func (s *Store) Get(key string) ([]byte, bool) {
 }
 
 // Set pose la valeur de key, sans échéance (une échéance existante est retirée, comme Redis).
-// Rend ErrOOM si la limite de mémoire serait dépassée.
+// Rend les mêmes erreurs que SetOpt.
 func (s *Store) Set(key string, value []byte) error {
 	_, err := s.SetOpt(key, value, SetOptions{})
 	return err
 }
 
 // SetOpt pose la valeur de key avec des options, et dit si elle a été posée (NX ou XX peuvent
-// l'empêcher). Rend ErrOOM si la limite de mémoire serait dépassée : rien n'est alors modifié.
+// l'empêcher). Rend ErrOOM si la limite de mémoire serait dépassée, ou l'erreur du journal : rien n'est
+// alors modifié.
 // value ne doit plus être modifiée par l'appelant.
 func (s *Store) SetOpt(key string, value []byte, opt SetOptions) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	exists := s.purge(key, s.nowMs())
+	exists, err := s.purge(key, s.nowMs())
+	if err != nil {
+		return false, err
+	}
 	if (opt.NX && exists) || (opt.XX && !exists) {
 		return false, nil
 	}
-	if err := s.put(key, value); err != nil {
-		return false, err
-	}
-	s.log([]byte("SET"), []byte(key), value)
+	cmds := [][][]byte{{[]byte("SET"), []byte(key), value}}
 	if opt.ExpireAt != 0 {
-		s.expires[key] = opt.ExpireAt
 		// L'échéance est écrite en heure absolue : « EX 10 » rejoué une heure plus tard ne doit pas
 		// repartir pour 10 secondes.
-		s.log([]byte("PEXPIREAT"), []byte(key), strconv.AppendInt(nil, opt.ExpireAt, 10))
+		cmds = append(cmds, [][]byte{[]byte("PEXPIREAT"), []byte(key), strconv.AppendInt(nil, opt.ExpireAt, 10)})
+	}
+	if err := s.put(key, value, cmds...); err != nil {
+		return false, err
+	}
+	if opt.ExpireAt != 0 {
+		s.expires[key] = opt.ExpireAt
 	} else {
 		delete(s.expires, key)
 	}
 	return true, nil
 }
 
-// Del supprime les clés et rend le nombre de clés qui existaient vraiment (non expirées).
-func (s *Store) Del(keys ...string) int {
+// Del supprime les clés et rend le nombre de clés qui existaient vraiment (non expirées). Si le journal
+// ne peut pas l'écrire, aucune n'est supprimée et son erreur est rendue.
+func (s *Store) Del(keys ...string) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now, n := s.nowMs(), 0
+	now, n, expired := s.nowMs(), 0, uint64(0)
+	var found []string        // les clés en mémoire, expirées ou non : toutes sont à supprimer
+	seen := map[string]bool{} // « DEL a a » ne compte a qu'une fois
 	for _, k := range keys {
-		if s.purge(k, now) {
-			s.remove(k)
+		if _, ok := s.data[k]; !ok || seen[k] {
+			continue
+		}
+		seen[k] = true
+		found = append(found, k)
+		if s.alive(k, now) {
 			n++
+		} else {
+			expired++
 		}
 	}
-	return n
+	if len(found) == 0 {
+		return 0, nil // rien à supprimer : rien à écrire dans le journal
+	}
+	if err := s.remove(found...); err != nil {
+		return 0, err
+	}
+	s.Expired.Add(expired)
+	return n, nil
 }
 
 // Exists compte les clés qui existent. Comme Redis, une clé citée deux fois compte deux fois.
@@ -202,7 +243,11 @@ func (s *Store) IncrBy(key string, delta int64) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var cur int64
-	if s.purge(key, s.nowMs()) {
+	exists, err := s.purge(key, s.nowMs())
+	if err != nil {
+		return 0, err
+	}
+	if exists {
 		n, ok := ParseInt(s.data[key])
 		if !ok {
 			return 0, ErrNotInteger
@@ -216,29 +261,32 @@ func (s *Store) IncrBy(key string, delta int64) (int64, error) {
 	}
 	cur += delta
 	// 9 → 10 prend un octet de plus : même un INCR peut dépasser la limite.
-	if err := s.put(key, strconv.AppendInt(nil, cur, 10)); err != nil {
+	incr := [][]byte{[]byte("INCRBY"), []byte(key), strconv.AppendInt(nil, delta, 10)}
+	if err := s.put(key, strconv.AppendInt(nil, cur, 10), incr); err != nil {
 		return 0, err
 	}
-	s.log([]byte("INCRBY"), []byte(key), strconv.AppendInt(nil, delta, 10))
 	return cur, nil
 }
 
 // Expire donne à key l'échéance at (UnixMilli). Rend false si key n'existe pas. Une échéance déjà
 // passée supprime la clé tout de suite, comme EXPIRE avec un nombre négatif chez Redis.
-func (s *Store) Expire(key string, at int64) bool {
+// Si le journal rate, rien ne change et son erreur est rendue.
+func (s *Store) Expire(key string, at int64) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.nowMs()
-	if !s.purge(key, now) {
-		return false
+	if exists, err := s.purge(key, now); !exists {
+		return false, err
 	}
 	if at <= now {
-		s.remove(key) // écrit un DEL dans le journal
-	} else {
-		s.expires[key] = at
-		s.log([]byte("PEXPIREAT"), []byte(key), strconv.AppendInt(nil, at, 10))
+		err := s.remove(key) // écrit un DEL dans le journal
+		return err == nil, err
 	}
-	return true
+	if err := s.log([][]byte{[]byte("PEXPIREAT"), []byte(key), strconv.AppendInt(nil, at, 10)}); err != nil {
+		return false, err
+	}
+	s.expires[key] = at
+	return true, nil
 }
 
 // TTL rend le temps qui reste à key, en millisecondes, ou TTLMissing / TTLNone.
@@ -256,19 +304,21 @@ func (s *Store) TTL(key string) int64 {
 	return at - now
 }
 
-// Persist retire l'échéance de key. Rend true s'il y en avait une.
-func (s *Store) Persist(key string) bool {
+// Persist retire l'échéance de key. Rend true s'il y en avait une, ou l'erreur du journal.
+func (s *Store) Persist(key string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.purge(key, s.nowMs()) {
-		return false
+	if exists, err := s.purge(key, s.nowMs()); !exists {
+		return false, err
 	}
 	if _, has := s.expires[key]; !has {
-		return false
+		return false, nil
+	}
+	if err := s.log([][]byte{[]byte("PERSIST"), []byte(key)}); err != nil {
+		return false, err
 	}
 	delete(s.expires, key)
-	s.log([]byte("PERSIST"), []byte(key))
-	return true
+	return true, nil
 }
 
 // Len rend le nombre de clés en mémoire, y compris celles qui ont expiré sans être encore

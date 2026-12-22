@@ -120,3 +120,63 @@ func TestParsePolicy(t *testing.T) {
 		t.Error("ParsePolicy(parfois) accepté")
 	}
 }
+
+// TestCoupeRateePuisRefaite : l'écriture rate ET le morceau écrit ne peut pas être retiré tout de
+// suite. Il doit l'être avant l'écriture suivante, sinon celle-ci irait derrière le morceau cassé.
+func TestCoupeRateePuisRefaite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "appendonly.aof")
+	a, err := Open(path, No)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Append(args("INCR", "n")); err != nil {
+		t.Fatal(err)
+	}
+	// Un fichier ouvert en lecture seule refuse vraiment l'écriture et la coupe.
+	bon := a.f
+	if a.f, err = os.Open(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Append(args("INCR", "refusee")); err == nil {
+		t.Fatal("Append sur un fichier en lecture seule : aucune erreur")
+	}
+	a.f.Close()
+	a.f = bon
+	bon.WriteString("*2\r\n$4\r\nIN") // le morceau que laisserait un disque plein
+
+	if err := a.Append(args("INCR", "n")); err != nil {
+		t.Fatalf("le disque remarche, mais Append rend %v", err)
+	}
+	a.Close()
+	if lues, truncated := relire(t, path); len(lues) != 2 || truncated || lues[1] != "INCR|n" {
+		t.Fatalf("relu %q (coupé : %v), attendu 2 fois INCR|n", lues, truncated)
+	}
+}
+
+// TestFsyncRateDefinitif : après un fsync raté, plus rien n'est accepté, même si le disque a l'air de
+// remarcher : des octets annoncés comme écrits sont peut-être déjà perdus.
+func TestFsyncRateDefinitif(t *testing.T) {
+	a, err := Open(filepath.Join(t.TempDir(), "appendonly.aof"), Always)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Un tube accepte l'écriture mais refuse vraiment fsync.
+	bon := a.f
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	a.f = w
+	if err := a.Append(args("INCR", "n")); err == nil {
+		t.Fatal("fsync raté : Append ne rend aucune erreur")
+	}
+	w.Close()
+	a.f = bon
+	if err := a.Append(args("INCR", "n")); err == nil {
+		t.Fatal("Append accepté après un fsync raté")
+	}
+	if err := a.Close(); err == nil {
+		t.Fatal("Close ne rend pas l'erreur du fsync raté")
+	}
+}

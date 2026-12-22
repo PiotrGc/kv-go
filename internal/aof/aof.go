@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"strings"
 	"sync"
@@ -53,7 +54,10 @@ type AOF struct {
 	f      *os.File
 	policy Policy
 	buf    []byte // réutilisé à chaque Append, pour ne pas allouer une tranche par commande
-	err    error  // la première erreur d'écriture : ensuite, plus rien n'est écrit
+	size   int64  // la fin de la dernière écriture réussie : c'est là qu'on coupe après une écriture ratée
+	torn   bool   // il reste peut-être un morceau de commande après size (la coupe a raté aussi)
+	failed bool   // la dernière écriture a raté : sert à ne journaliser que les changements d'état
+	err    error  // un fsync a raté : définitif jusqu'au redémarrage (voir sync)
 	stop   chan struct{}
 	done   chan struct{}
 }
@@ -65,7 +69,12 @@ func Open(path string, p Policy) (*AOF, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &AOF{f: f, policy: p, stop: make(chan struct{}), done: make(chan struct{})}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	a := &AOF{f: f, size: fi.Size(), policy: p, stop: make(chan struct{}), done: make(chan struct{})}
 	if p == EverySec {
 		go a.syncEverySecond()
 	} else {
@@ -74,26 +83,72 @@ func Open(path string, p Policy) (*AOF, error) {
 	return a, nil
 }
 
-// Append ajoute une commande à la fin du journal.
-// Elle est appelée par le store SOUS SON VERROU : le journal reçoit donc les écritures dans l'ordre
-// exact où elles ont été appliquées, même avec 100 clients en même temps.
-// shortcut: une erreur d'écriture (disque plein…) est gardée et affichée à la fermeture, mais le
-// serveur continue d'accepter les écritures (Redis, lui, les refuse avec MISCONF). À faire avant
-// tout usage où les données comptent vraiment.
-func (a *AOF) Append(args [][]byte) {
+// Append ajoute des commandes à la fin du journal : toutes, ou aucune si elle rend une erreur.
+// Elle est appelée par le store SOUS SON VERROU et AVANT de modifier les données : le journal reçoit
+// donc les écritures dans l'ordre exact où elles sont appliquées, même avec 100 clients en même temps,
+// et une écriture refusée ne laisse de trace ni dans le journal, ni en mémoire.
+//
+// Après une écriture ratée (disque plein…), chaque appel réessaie : dès que le disque remarche, les
+// écritures repartent toutes seules. La panne et le retour sont journalisés une fois chacun.
+func (a *AOF) Append(cmds ...[][]byte) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.err != nil {
-		return
+		return a.err
 	}
-	a.buf = resp.AppendCommand(a.buf[:0], args)
-	if _, err := a.f.Write(a.buf); err != nil {
-		a.err = err
-		return
+	err := a.write(cmds)
+	if a.err == nil && (err != nil) != a.failed { // l'état vient de changer (un fsync raté est déjà journalisé)
+		a.failed = err != nil
+		if a.failed {
+			log.Printf("journal : écriture impossible, les commandes d'écriture sont refusées (MISCONF) tant que ça dure : %v", err)
+		} else {
+			log.Print("journal : l'écriture remarche, les commandes d'écriture sont de nouveau acceptées")
+		}
 	}
-	if a.policy == Always {
-		a.err = a.f.Sync()
+	return err
+}
+
+// write écrit les commandes en un seul appel système. Si ça rate, elle remet le journal comme avant :
+// un disque plein peut couper une commande au milieu, et la suivante, écrite derrière ce morceau,
+// rendrait le journal illisible au prochain démarrage. Demande le verrou.
+func (a *AOF) write(cmds [][][]byte) error {
+	if a.torn {
+		if err := a.cut(); err != nil {
+			return err
+		}
 	}
+	a.buf = a.buf[:0]
+	for _, args := range cmds {
+		a.buf = resp.AppendCommand(a.buf, args)
+	}
+	_, err := a.f.Write(a.buf)
+	if err == nil && a.policy == Always {
+		err = a.sync()
+	}
+	if err != nil {
+		a.cut() // si la coupe rate aussi, torn la fera refaire avant la prochaine écriture
+		return err
+	}
+	a.size += int64(len(a.buf))
+	return nil
+}
+
+// cut raccourcit le journal à la fin de la dernière écriture réussie. Demande le verrou.
+func (a *AOF) cut() error {
+	err := a.f.Truncate(a.size)
+	a.torn = err != nil
+	return err
+}
+
+// sync demande un fsync. Un échec est définitif : après un fsync raté, Linux peut oublier les octets
+// en attente, et le fsync suivant dirait « OK » alors qu'ils sont perdus. Plus rien n'est donc écrit
+// jusqu'au redémarrage, qui repart de ce que le disque contient vraiment. Demande le verrou.
+// Doc : https://wiki.postgresql.org/wiki/Fsync_Errors
+func (a *AOF) sync() error {
+	if a.err = a.f.Sync(); a.err != nil {
+		log.Printf("journal : fsync raté, les commandes d'écriture sont refusées (MISCONF) jusqu'au redémarrage : %v", a.err)
+	}
+	return a.err
 }
 
 // syncEverySecond fait un fsync par seconde jusqu'à Close (politique everysec).
@@ -108,15 +163,15 @@ func (a *AOF) syncEverySecond() {
 		case <-t.C:
 			a.mu.Lock()
 			if a.err == nil {
-				a.err = a.f.Sync()
+				a.sync()
 			}
 			a.mu.Unlock()
 		}
 	}
 }
 
-// Close arrête le fsync périodique, fait un dernier fsync et ferme le fichier. Rend la première
-// erreur rencontrée depuis l'ouverture.
+// Close arrête le fsync périodique, fait un dernier fsync et ferme le fichier. Rend aussi
+// l'erreur d'un fsync raté avant la fermeture.
 func (a *AOF) Close() error {
 	close(a.stop)
 	<-a.done

@@ -36,7 +36,7 @@ func TestCompteurExpirees(t *testing.T) {
 	if n := s.Expired.Value(); n != 0 {
 		t.Fatalf("après une lecture : %d, attendu 0 (la clé n'est pas encore supprimée)", n)
 	}
-	if n := s.Del("lue"); n != 0 {
+	if n, err := s.Del("lue"); err != nil || n != 0 {
 		t.Fatalf("DEL d'une clé expirée a rendu %d, attendu 0", n)
 	}
 	s.Del("lue")

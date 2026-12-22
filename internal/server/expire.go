@@ -55,7 +55,7 @@ func set(db *store.Store, w *bufio.Writer, args [][]byte) {
 	ok, err := db.SetOpt(string(args[1]), args[2], opt)
 	switch {
 	case err != nil:
-		writeOOM(w) // la seule erreur possible : la limite de mémoire (V0.4)
+		writeStoreError(w, err) // mémoire pleine (V0.4) ou journal en panne (V1.3)
 	case !ok:
 		resp.WriteNull(w) // NX ou XX a empêché l'écriture
 	default:
@@ -83,7 +83,8 @@ func expireCmd(unit int64) func(*store.Store, *bufio.Writer, [][]byte) {
 			resp.WriteError(w, "ERR invalid expire time in '"+strings.ToLower(string(args[0]))+"' command")
 			return
 		}
-		resp.WriteInt(w, boolInt(db.Expire(string(args[1]), at)))
+		set, err := db.Expire(string(args[1]), at)
+		writeCount(w, boolInt(set), err)
 	}
 }
 
@@ -119,7 +120,8 @@ func pttl(db *store.Store, w *bufio.Writer, args [][]byte) {
 
 // persist : PERSIST clé → 1 si une échéance a été retirée, 0 sinon.
 func persist(db *store.Store, w *bufio.Writer, args [][]byte) {
-	resp.WriteInt(w, boolInt(db.Persist(string(args[1]))))
+	removed, err := db.Persist(string(args[1]))
+	writeCount(w, boolInt(removed), err)
 }
 
 // dbsize : DBSIZE → le nombre de clés en mémoire (les expirées pas encore supprimées comptent,
@@ -148,5 +150,6 @@ func pexpireat(db *store.Store, w *bufio.Writer, args [][]byte) {
 		resp.WriteError(w, "ERR "+store.ErrNotInteger.Error())
 		return
 	}
-	resp.WriteInt(w, boolInt(db.Expire(string(args[1]), at)))
+	set, err := db.Expire(string(args[1]), at)
+	writeCount(w, boolInt(set), err)
 }

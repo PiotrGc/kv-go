@@ -53,7 +53,12 @@ func (s *Store) expireCycle() {
 			}
 			checked++
 			if at <= now {
-				s.remove(k)
+				if s.remove(k) != nil {
+					// Le journal ne s'écrit plus : la clé reste en mémoire, invisible pour les clients, et
+					// le prochain cycle réessaiera (l'erreur est déjà journalisée par internal/aof).
+					s.mu.Unlock()
+					return
+				}
 				s.Expired.Inc()
 				expired++
 			}

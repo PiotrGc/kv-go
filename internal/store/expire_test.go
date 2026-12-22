@@ -48,7 +48,7 @@ func TestTTL(t *testing.T) {
 	if ttl := s.TTL("a"); ttl != TTLNone {
 		t.Fatalf("TTL sans échéance = %d, attendu %d", ttl, TTLNone)
 	}
-	if !s.Expire("a", dans(h, 10*time.Second)) {
+	if ok, err := s.Expire("a", dans(h, 10*time.Second)); err != nil || !ok {
 		t.Fatal("Expire sur une clé existante a rendu false")
 	}
 	if ttl := s.TTL("a"); ttl != 10_000 {
@@ -80,7 +80,7 @@ func TestExpirationParesseuse(t *testing.T) {
 	if ttl := s.TTL("a"); ttl != TTLMissing {
 		t.Errorf("TTL d'une clé expirée = %d, attendu %d", ttl, TTLMissing)
 	}
-	if n := s.Del("a"); n != 0 {
+	if n, err := s.Del("a"); err != nil || n != 0 {
 		t.Errorf("Del d'une clé expirée = %d, attendu 0 (elle n'existait déjà plus)", n)
 	}
 }
@@ -115,30 +115,30 @@ func TestIncrGardeLEcheance(t *testing.T) {
 func TestPersist(t *testing.T) {
 	s, h := nouveau()
 	s.Set("a", []byte("1"))
-	if s.Persist("a") {
+	if ok, err := s.Persist("a"); err != nil || ok {
 		t.Error("Persist sur une clé sans échéance a rendu true")
 	}
 	s.Expire("a", dans(h, time.Second))
-	if !s.Persist("a") {
+	if ok, err := s.Persist("a"); err != nil || !ok {
 		t.Error("Persist sur une clé avec échéance a rendu false")
 	}
 	h.avancer(time.Hour)
 	if _, ok := s.Get("a"); !ok {
 		t.Error("la clé a expiré après Persist")
 	}
-	if s.Persist("absente") {
+	if ok, err := s.Persist("absente"); err != nil || ok {
 		t.Error("Persist sur une clé absente a rendu true")
 	}
 }
 
 func TestExpireCasLimites(t *testing.T) {
 	s, h := nouveau()
-	if s.Expire("absente", dans(h, time.Second)) {
+	if ok, err := s.Expire("absente", dans(h, time.Second)); err != nil || ok {
 		t.Error("Expire sur une clé absente a rendu true")
 	}
 	// Une échéance déjà passée supprime la clé tout de suite (EXPIRE a -1 chez Redis), et rend true.
 	s.Set("a", []byte("1"))
-	if !s.Expire("a", dans(h, -time.Second)) {
+	if ok, err := s.Expire("a", dans(h, -time.Second)); err != nil || !ok {
 		t.Error("Expire dans le passé a rendu false")
 	}
 	if s.Len() != 0 {

@@ -6,7 +6,6 @@ package server
 
 import (
 	"bufio"
-	"errors"
 
 	"github.com/PiotrGc/kv-go/internal/resp"
 	"github.com/PiotrGc/kv-go/internal/store"
@@ -24,7 +23,8 @@ func get(db *store.Store, w *bufio.Writer, args [][]byte) {
 
 // del : DEL clé [clé…] → le nombre de clés supprimées.
 func del(db *store.Store, w *bufio.Writer, args [][]byte) {
-	resp.WriteInt(w, int64(db.Del(keyNames(args[1:])...)))
+	n, err := db.Del(keyNames(args[1:])...)
+	writeCount(w, int64(n), err)
 }
 
 // exists : EXISTS clé [clé…] → le nombre de clés qui existent (les doublons comptent).
@@ -51,15 +51,7 @@ func incrby(db *store.Store, w *bufio.Writer, args [][]byte) {
 // incrBy fait l'incrément dans le store et écrit la réponse, ou l'erreur de Redis qui correspond.
 func incrBy(db *store.Store, w *bufio.Writer, key []byte, delta int64) {
 	n, err := db.IncrBy(string(key), delta)
-	// errors.Is : chaque erreur du store a son message. OOM a son propre préfixe chez Redis.
-	switch {
-	case errors.Is(err, store.ErrOOM):
-		writeOOM(w)
-	case err != nil: // pas un entier, ou débordement
-		resp.WriteError(w, "ERR "+err.Error())
-	default:
-		resp.WriteInt(w, n)
-	}
+	writeCount(w, n, err)
 }
 
 // keys : KEYS motif → un tableau des clés qui correspondent.

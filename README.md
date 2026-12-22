@@ -151,6 +151,10 @@ docker run … ghcr.io/piotrgc/kv-go:v1.2 -bind 0.0.0.0 -appendfilename /data/ap
 - **Expiration à la Redis** : paresseuse (exacte, mais ne voit que ce qu'on touche) et active, par échantillons de 20 clés. On recommence aussitôt si plus d'un quart avaient expiré.
 - **Limite de mémoire de type `noeviction`.** Une écriture qui ferait dépasser `maxmemory` est refusée. Les lectures et les suppressions continuent.
 - **Journal AOF écrit sous le verrou du store**, donc dans l'ordre exact des écritures. Il contient l'*effet* de chaque commande sous une forme rejouable à tout moment : les échéances en heure absolue (`PEXPIREAT`), et les expirations sous la forme d'un `DEL`. Le rejeu se fait « temps arrêté », comme Redis pendant le chargement.
+- **Le journal d'abord, la mémoire ensuite.** Si le journal ne s'écrit plus (disque plein), la commande est refusée avec `-MISCONF Errors writing to the AOF file: …` et rien ne change en mémoire ; les lectures continuent. Un `OK` veut donc dire « c'est dans le journal ».
+  - Le morceau de commande laissé par l'écriture ratée est retiré aussitôt : sinon, la commande suivante s'écrirait derrière et le journal deviendrait illisible.
+  - Chaque écriture réessaie : tout repart seul quand le disque remarche. La panne et le retour sont affichés une fois chacun.
+  - Un `fsync` raté est définitif jusqu'au redémarrage : Linux a pu oublier les octets en attente, et le `fsync` suivant dirait « OK » à tort.
 - **Le parser compte des octets, pas des caractères**, et ne réserve jamais d'un coup la taille annoncée par le client.
 
 ## Benchmark
@@ -189,7 +193,6 @@ Ce que ça montre :
 - **La page `/metrics` n'a pas de mot de passe non plus** : son port n'est jamais publié, seul Prometheus le lit, sur un réseau Docker interne.
 - **La mémoire des commandes en cours de lecture n'est pas comptée** dans `maxmemory` : au pire 1000 clients × 16 Mio. C'est à régler avant toute ouverture au réseau.
 - **Le journal ne fait que grossir** : il n'y a pas de réécriture (`BGREWRITEAOF`).
-- **Une erreur d'écriture du journal** (disque plein) n'arrête pas les écritures (Redis répond `MISCONF`).
 - **Pas de** listes, hashes, ensembles, pub/sub, transactions, Lua, réplication ni RESP3.
 
 ## Tests
@@ -203,9 +206,10 @@ Plus de 210 tests, qui couvrent :
 - des tests en table pour le parser, et des tests d'intégration sur une vraie socket, avec les réponses vérifiées octet par octet ;
 - une fausse horloge pour l'expiration ;
 - des redémarrages simulés pour le journal, y compris 50 clients en parallèle ;
+- une vraie panne d'écriture du journal, provoquée par une limite de taille de fichier du noyau (Linux) ;
 - trois cibles de fuzzing.
 
-Chaque règle importante a été vérifiée **par mutation** (on casse le code exprès, et un test doit échouer) : 108 mutations, toutes détectées. Chaque version a aussi été testée à la main avec le vrai `redis-cli`.
+Chaque règle importante a été vérifiée **par mutation** (on casse le code exprès, et un test doit échouer) : 121 mutations, toutes détectées. Chaque version a aussi été testée à la main avec le vrai `redis-cli`.
 
 ## Historique
 - **V0.0** : le parser RESP2, avec limites, refus stricts et fuzzing
@@ -217,3 +221,4 @@ Chaque règle importante a été vérifiée **par mutation** (on casse le code e
 - **V1.0** : README, benchmark face à Redis
 - **V1.1** : `-bind`, arrêt propre sur SIGTERM, l'image Docker `scratch` et la CI (tests sous Linux, image testée, publication sur GHCR)
 - **V1.2** : métriques Prometheus (`-metrics-addr`), avec un mini serveur HTTP écrit à la main
+- **V1.3** : une erreur d'écriture du journal est affichée et les écritures sont refusées (`MISCONF`) jusqu'au retour du disque

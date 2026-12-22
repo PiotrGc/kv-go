@@ -25,7 +25,7 @@ func TestSetGetDel(t *testing.T) {
 	if n := s.Exists("a", "a", "b", "absente"); n != 3 {
 		t.Fatalf("Exists = %d, attendu 3", n)
 	}
-	if n := s.Del("a", "absente", "a"); n != 1 {
+	if n, err := s.Del("a", "absente", "a"); err != nil || n != 1 {
 		t.Fatalf("Del = %d, attendu 1 (une seule clé supprimée pour de vrai)", n)
 	}
 	if _, ok := s.Get("a"); ok {
