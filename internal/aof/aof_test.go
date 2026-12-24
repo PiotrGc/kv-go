@@ -176,6 +176,9 @@ func TestFsyncRateDefinitif(t *testing.T) {
 	if err := a.Append(args("INCR", "n")); err == nil {
 		t.Fatal("Append accepté après un fsync raté")
 	}
+	if failed, _ := a.State(); !failed {
+		t.Error("State ne signale pas un fsync raté")
+	}
 	if err := a.Close(); err == nil {
 		t.Fatal("Close ne rend pas l'erreur du fsync raté")
 	}

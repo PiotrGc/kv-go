@@ -9,6 +9,7 @@ package server
 import (
 	"strings"
 
+	"github.com/PiotrGc/kv-go/internal/aof"
 	"github.com/PiotrGc/kv-go/internal/metrics"
 	"github.com/PiotrGc/kv-go/internal/store"
 )
@@ -40,6 +41,22 @@ func NewMetrics(r *metrics.Registry, db *store.Store) *Metrics {
 	db.OOMRejections = r.Counter("kv_go_oom_rejections_total",
 		"Écritures refusées parce que maxmemory serait dépassée.")
 	return m
+}
+
+// JournalMetrics enregistre l'état du journal dans r (V1.4). Sans elles, un disque plein ne se voyait que
+// dans les logs : kv-go répond encore à PING et aux lectures, donc Prometheus le croyait en bonne santé.
+func JournalMetrics(r *metrics.Registry, journal *aof.AOF) {
+	r.GaugeFunc("kv_go_aof_write_failed", "1 si la dernière écriture du journal a raté (les écritures des clients sont refusées), sinon 0.",
+		func() float64 {
+			if failed, _ := journal.State(); failed {
+				return 1
+			}
+			return 0
+		})
+	r.GaugeFunc("kv_go_aof_size_bytes", "Taille du journal (AOF) en octets.", func() float64 {
+		_, size := journal.State()
+		return float64(size)
+	})
 }
 
 // commande compte une commande reçue. Une commande inconnue compte dans « unknown », sans son nom :

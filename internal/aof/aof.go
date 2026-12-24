@@ -151,6 +151,15 @@ func (a *AOF) sync() error {
 	return a.err
 }
 
+// State dit si la dernière écriture a raté (ou un fsync, sans retour avant le redémarrage), et la taille du
+// journal en octets. Utilisée par les métriques. Sans client qui écrit, rien n'est essayé : l'état reste
+// celui de la dernière tentative.
+func (a *AOF) State() (failed bool, size int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.failed || a.err != nil, a.size
+}
+
 // syncEverySecond fait un fsync par seconde jusqu'à Close (politique everysec).
 func (a *AOF) syncEverySecond() {
 	defer close(a.done)

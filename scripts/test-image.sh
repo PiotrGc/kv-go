@@ -97,7 +97,8 @@ page > "$tmp/metrics"
 grep -q '^kv_go_commands_total{command="set"} 1$' "$tmp/metrics" \
   && grep -q '^kv_go_commands_total{command="incr"} 1$' "$tmp/metrics" \
   && grep -q '^kv_go_commands_total{command="unknown"} 1$' "$tmp/metrics" \
-  && grep -q '^kv_go_keys 1$' "$tmp/metrics" && ! grep -qi 'nimp' "$tmp/metrics"
+  && grep -q '^kv_go_keys 1$' "$tmp/metrics" && grep -q '^kv_go_aof_write_failed 0$' "$tmp/metrics" \
+  && grep -q '^kv_go_aof_size_bytes [1-9]' "$tmp/metrics" && ! grep -qi 'nimp' "$tmp/metrics"
 verifier "page /metrics : SET, INCR et commande inconnue comptés (sans son nom), 1 clé" $?
 docker run --rm -i --network none --entrypoint promtool "$prom" check metrics < "$tmp/metrics" >/dev/null 2>&1
 verifier "promtool check metrics : page valide" $?

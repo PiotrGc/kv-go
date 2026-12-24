@@ -62,6 +62,7 @@ func main() {
 
 	// Le journal est rejoué AVANT d'ouvrir la socket : un client ne voit jamais des données à moitié
 	// rechargées. Puis on le rouvre en ajout, et le store y écrit chaque écriture (OnWrite).
+	var journal *aof.AOF // nil avec -appendonly=false
 	if *appendOnly {
 		n, truncated, err := server.Replay(db, *appendFile)
 		if err != nil {
@@ -71,7 +72,7 @@ func main() {
 			log.Printf("attention : la dernière commande de %s était coupée (crash ?), elle a été retirée", *appendFile)
 		}
 		log.Printf("%d commandes rejouées depuis %s (%d clés)", n, *appendFile, db.Len())
-		journal, err := aof.Open(*appendFile, policy)
+		journal, err = aof.Open(*appendFile, policy)
 		if err != nil {
 			log.Fatalf("impossible d'ouvrir le journal : %v", err)
 		}
@@ -105,6 +106,9 @@ func main() {
 		reg := metrics.NewRegistry()
 		reg.RegisterRuntime()
 		srv.Metrics = server.NewMetrics(reg, db)
+		if journal != nil {
+			server.JournalMetrics(reg, journal)
+		}
 		mln, err := net.Listen("tcp", *metricsAddr)
 		if err != nil {
 			log.Fatalf("impossible d'écouter sur %s pour les métriques : %v", *metricsAddr, err)

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/PiotrGc/kv-go/internal/aof"
+	"github.com/PiotrGc/kv-go/internal/metrics"
 	"github.com/PiotrGc/kv-go/internal/store"
 )
 
@@ -133,4 +134,43 @@ func TestPanneEntreSetEtEcheance(t *testing.T) {
 		t.Errorf("journal : %d octets après le refus, attendu %d comme avant", n, avant)
 	}
 	fermer()
+}
+
+// TestMetriquesDuJournal : la page passe à 1 quand le journal ne s'écrit plus, revient à 0 quand il
+// remarche, et donne la taille exacte du fichier.
+func TestMetriquesDuJournal(t *testing.T) {
+	ecouterLog(t)
+	path := filepath.Join(t.TempDir(), "appendonly.aof")
+	journal, err := aof.Open(path, aof.Always)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	r := metrics.NewRegistry()
+	JournalMetrics(r, journal)
+	verifier := func(quand string, panne float64) {
+		t.Helper()
+		if v := mesure(t, r, "kv_go_aof_write_failed"); v != panne {
+			t.Errorf("%s : kv_go_aof_write_failed = %v, attendu %v", quand, v, panne)
+		}
+		if v := mesure(t, r, "kv_go_aof_size_bytes"); v != float64(taille(t, path)) {
+			t.Errorf("%s : kv_go_aof_size_bytes = %v, le fichier fait %d octets", quand, v, taille(t, path))
+		}
+	}
+	ecrire := func() error { return journal.Append([][]byte{[]byte("SET"), []byte("a"), []byte("1")}) }
+
+	if err := ecrire(); err != nil {
+		t.Fatal(err)
+	}
+	verifier("au départ", 0)
+	liberer := remplirDisque(t, path, 10)
+	if ecrire() == nil {
+		t.Fatal("disque plein : l'écriture a réussi")
+	}
+	verifier("disque plein", 1)
+	liberer()
+	if err := ecrire(); err != nil {
+		t.Fatal(err)
+	}
+	verifier("après le retour du disque", 0)
 }

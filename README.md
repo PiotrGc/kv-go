@@ -60,7 +60,7 @@ L'image part de `scratch` : elle ne contient que le binaire et le dossier du jou
 
 ```sh
 docker run -d -p 127.0.0.1:6380:6380 --read-only --cap-drop ALL --security-opt no-new-privileges \
-  -v kv-go-data:/data ghcr.io/piotrgc/kv-go:v1.3
+  -v kv-go-data:/data ghcr.io/piotrgc/kv-go:v1.4
 ```
 
 Le journal vit dans le volume `kv-go-data` : il survit à la suppression du conteneur. **Publier le port sur `127.0.0.1` seulement** : kv-go n'a pas de mot de passe. `scripts/test-image.sh` vérifie tout ça sur une image construite, y compris l'arrêt propre et le rejeu dans un conteneur neuf.
@@ -88,13 +88,15 @@ Avec `-metrics-addr`, un second port sert `/metrics` au format texte de Promethe
 | `kv_go_keys` | jauge | clés en mémoire (y compris les clés expirées pas encore supprimées) |
 | `kv_go_memory_used_bytes`, `kv_go_memory_max_bytes` | jauges | les octets comptés pour `maxmemory` (le `used_memory` de `INFO`) et la limite |
 | `kv_go_expired_keys_total` | compteur | clés supprimées parce qu'elles avaient expiré |
+| `kv_go_aof_write_failed` | jauge | 1 si la dernière écriture du journal a raté (disque plein…) : les écritures des clients sont refusées |
+| `kv_go_aof_size_bytes` | jauge | la taille du journal |
 | `kv_go_oom_rejections_total` | compteur | écritures refusées avec l'erreur OOM |
 | `process_start_time_seconds`, `go_goroutines`, `go_memstats_heap_alloc_bytes` | jauges | le processus |
 
 Aucune donnée du client n'entre dans une étiquette : ni clé, ni valeur, ni IP. Une commande inconnue compte dans `command="unknown"`, sans son nom : sinon, un client pourrait créer autant de séries qu'il le veut et faire tomber Prometheus. Les commandes rejouées depuis le journal au démarrage ne sont pas comptées : ce ne sont pas des commandes de clients.
 
 ```sh
-docker run … ghcr.io/piotrgc/kv-go:v1.3 -bind 0.0.0.0 -appendfilename /data/appendonly.aof -metrics-addr :9121
+docker run … ghcr.io/piotrgc/kv-go:v1.4 -bind 0.0.0.0 -appendfilename /data/appendonly.aof -metrics-addr :9121
 ```
 
 ## Architecture
@@ -222,3 +224,4 @@ Chaque règle importante a été vérifiée **par mutation** (on casse le code e
 - **V1.1** : `-bind`, arrêt propre sur SIGTERM, l'image Docker `scratch` et la CI (tests sous Linux, image testée, publication sur GHCR)
 - **V1.2** : métriques Prometheus (`-metrics-addr`), avec un mini serveur HTTP écrit à la main
 - **V1.3** : une erreur d'écriture du journal est affichée et les écritures sont refusées (`MISCONF`) jusqu'au retour du disque
+- **V1.4** : cette panne se voit dans `/metrics` (`kv_go_aof_write_failed`), avec la taille du journal
