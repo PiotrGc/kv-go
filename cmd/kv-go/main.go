@@ -61,7 +61,7 @@ func main() {
 	db.MaxMemory = limit
 
 	// Le journal est rejoué AVANT d'ouvrir la socket : un client ne voit jamais des données à moitié
-	// rechargées. Puis on le rouvre en ajout, et le store y écrit chaque écriture (OnWrite).
+	// rechargées. Puis on le rouvre en ajout, et le store y écrit chaque écriture (Attach).
 	var journal *aof.AOF // nil avec -appendonly=false
 	if *appendOnly {
 		n, truncated, err := server.Replay(db, *appendFile)
@@ -82,7 +82,7 @@ func main() {
 				log.Printf("journal : %v", err)
 			}
 		}()
-		db.OnWrite = journal.Append
+		server.Attach(db, journal)
 	}
 
 	// Par défaut 127.0.0.1 : joignable depuis ce PC, jamais depuis le réseau. Sans mot de passe,

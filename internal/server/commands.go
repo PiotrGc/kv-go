@@ -42,6 +42,8 @@ var commands = map[string]command{
 	"DBSIZE":    {arity: 1, run: dbsize},
 	// V0.4 : la mémoire (memory.go).
 	"INFO": {arity: -1, run: info},
+	// V1.5 : la réécriture du journal (aof.go).
+	"BGREWRITEAOF": {arity: 1, run: bgrewriteaof},
 }
 
 // execute trouve la commande, vérifie son nombre d'arguments, puis l'exécute.

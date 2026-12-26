@@ -5,6 +5,8 @@ package store
 
 import (
 	"errors"
+	"iter"
+	"maps"
 	"math"
 	"strconv"
 	"sync"
@@ -46,6 +48,9 @@ type Store struct {
 	// l'ordre exact des écritures, et AVANT de modifier les données (V1.3) : s'il rend une erreur,
 	// l'écriture est refusée et rien ne change. nil = pas de journal. À régler avant toute utilisation.
 	OnWrite func(cmds ...[][]byte) error
+	// OnRewrite lance la réécriture du journal en arrière-plan (V1.5). nil = pas de journal. À régler
+	// avant toute utilisation.
+	OnRewrite func() error
 	// Expired et OOMRejections : les compteurs des clés expirées supprimées et des écritures refusées
 	// (V1.2). nil = aucune mesure. À régler avant toute utilisation.
 	Expired       *metrics.Counter
@@ -319,6 +324,30 @@ func (s *Store) Persist(key string) (bool, error) {
 	}
 	delete(s.expires, key)
 	return true, nil
+}
+
+// Snapshot prend une photo des données et rend les commandes qui les recréent (SET, et PEXPIREAT pour une
+// échéance, en heure absolue). begin est appelée au moment exact de la photo : aucune écriture n'a lieu
+// entre les deux (V1.5, pour la réécriture du journal).
+//
+// Seules les tables sont copiées, pas les valeurs : elles ne sont jamais modifiées sur place (voir Store).
+// Les clients attendent le temps de copier les tables, pas le temps d'écrire le fichier. Une clé expirée pas encore supprimée
+// est gardée : son DEL arrivera dans la suite du journal.
+func (s *Store) Snapshot(begin func()) iter.Seq[[][]byte] {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	begin()
+	data, expires := maps.Clone(s.data), maps.Clone(s.expires)
+	return func(yield func([][]byte) bool) {
+		for k, v := range data {
+			if !yield([][]byte{[]byte("SET"), []byte(k), v}) {
+				return
+			}
+			if at, ok := expires[k]; ok && !yield([][]byte{[]byte("PEXPIREAT"), []byte(k), strconv.AppendInt(nil, at, 10)}) {
+				return
+			}
+		}
+	}
 }
 
 // Len rend le nombre de clés en mémoire, y compris celles qui ont expiré sans être encore

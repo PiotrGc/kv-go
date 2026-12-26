@@ -13,8 +13,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"iter"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -50,7 +52,12 @@ func ParsePolicy(s string) (Policy, error) {
 
 // AOF : un journal ouvert en écriture. Append peut être appelé depuis plusieurs goroutines.
 type AOF struct {
+	// Snapshot rend les commandes qui recréent toutes les données, et appelle begin pendant qu'aucune
+	// écriture n'est possible (store.Snapshot, V1.5). nil = pas de réécriture. À régler avant toute utilisation.
+	Snapshot func(begin func()) iter.Seq[[][]byte]
+
 	mu     sync.Mutex
+	path   string
 	f      *os.File
 	policy Policy
 	buf    []byte // réutilisé à chaque Append, pour ne pas allouer une tranche par commande
@@ -60,21 +67,37 @@ type AOF struct {
 	err    error  // un fsync a raté : définitif jusqu'au redémarrage (voir sync)
 	stop   chan struct{}
 	done   chan struct{}
+
+	// La réécriture (rewrite.go).
+	rewriting bool           // une réécriture tourne : jamais deux à la fois
+	rewrites  sync.WaitGroup // pour que Close attende sa fin
+	base      int64          // taille du journal après la dernière réécriture, 0 au démarrage
+	autoMin   int64          // en dessous, pas de réécriture automatique
 }
 
 // Open ouvre (ou crée) le journal path pour y ajouter des commandes.
 // O_APPEND : chaque écriture va à la fin du fichier, jamais ailleurs. 0600 : lisible par moi seul.
+// O_RDWR : la réécriture relit la fin du journal.
 func Open(path string, p Policy) (*AOF, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, err
+	}
+	// Si path est un lien symbolique, la réécriture doit remplacer le vrai fichier, pas le lien.
+	if path, err = filepath.EvalSymlinks(path); err != nil {
+		f.Close()
+		return nil, err
+	}
+	// Une réécriture interrompue par un crash : son fichier est incomplet et ne sert plus à rien.
+	if err := os.Remove(path + tmpSuffix); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		log.Printf("journal : fichier temporaire impossible à supprimer : %v", err)
 	}
 	fi, err := f.Stat()
 	if err != nil {
 		f.Close()
 		return nil, err
 	}
-	a := &AOF{f: f, size: fi.Size(), policy: p, stop: make(chan struct{}), done: make(chan struct{})}
+	a := &AOF{path: path, f: f, size: fi.Size(), policy: p, autoMin: defaultAutoMin, stop: make(chan struct{}), done: make(chan struct{})}
 	if p == EverySec {
 		go a.syncEverySecond()
 	} else {
@@ -90,6 +113,8 @@ func Open(path string, p Policy) (*AOF, error) {
 //
 // Après une écriture ratée (disque plein…), chaque appel réessaie : dès que le disque remarche, les
 // écritures repartent toutes seules. La panne et le retour sont journalisés une fois chacun.
+//
+// Quand le journal dépasse autoMin et a doublé depuis la dernière réécriture, elle en lance une.
 func (a *AOF) Append(cmds ...[][]byte) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -104,6 +129,9 @@ func (a *AOF) Append(cmds ...[][]byte) error {
 		} else {
 			log.Print("journal : l'écriture remarche, les commandes d'écriture sont de nouveau acceptées")
 		}
+	}
+	if a.Snapshot != nil && a.size >= a.autoMin && a.size >= 2*a.base {
+		a.startRewrite() // une erreur est normale ici : une réécriture tourne peut-être déjà
 	}
 	return err
 }
@@ -179,11 +207,14 @@ func (a *AOF) syncEverySecond() {
 	}
 }
 
-// Close arrête le fsync périodique, fait un dernier fsync et ferme le fichier. Rend aussi
+// Close arrête le fsync périodique, abandonne une réécriture en cours (l'ancien journal est complet), fait un dernier fsync et ferme le fichier. Rend aussi
 // l'erreur d'un fsync raté avant la fermeture.
 func (a *AOF) Close() error {
+	a.mu.Lock() // startRewrite regarde stop sous ce verrou : aucune réécriture ne démarre après
 	close(a.stop)
+	a.mu.Unlock()
 	<-a.done
+	a.rewrites.Wait()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	// errors.Join regroupe plusieurs erreurs en une (les nil sont ignorées).

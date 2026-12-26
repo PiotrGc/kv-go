@@ -106,6 +106,14 @@ code=$(curl -s -o /dev/null --max-time 2 -w '%{http_code}' "http://127.0.0.1:$mp
 [ "$code" = "404" ]
 verifier "port des métriques : rien d'autre que /metrics (reçu : $code)" $?
 
+# 5 bis. La réécriture du journal (V1.5) marche dans le conteneur durci : le fichier temporaire se crée dans
+#    /data et remplace le journal. Le test 7 vérifie que le journal réécrit se rejoue.
+[ "$(resp BGREWRITEAOF)" = "Background append only file rewriting started" ]
+code=$?
+sleep 1
+[ "$code" = "0" ] && docker logs "$nom" 2>&1 | grep -q "journal réécrit"
+verifier "BGREWRITEAOF : journal réécrit dans le volume" $?
+
 # 6. docker stop envoie SIGTERM : kv-go doit s'arrêter proprement, et vite (sans attendre les 10 s au bout
 #    desquelles Docker tue le processus).
 debut=$(date +%s%N)

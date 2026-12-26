@@ -24,7 +24,7 @@ func session(t *testing.T, db *store.Store, path string, p aof.Policy) (addr str
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.OnWrite = a.Append
+	Attach(db, a)
 	return lancer(t, &Server{DB: db}), func() { a.Close() }
 }
 

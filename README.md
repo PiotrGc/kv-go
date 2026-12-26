@@ -72,7 +72,7 @@ Le journal vit dans le volume `kv-go-data` : il survit à la suppression du cont
 | Connexion | `PING`, `ECHO` |
 | Chaînes | `SET` (avec `EX`, `PX`, `NX`, `XX`), `GET`, `DEL`, `EXISTS`, `INCR`, `DECR`, `INCRBY`, `KEYS` (motifs `*`, `?`, `[a-c]`, `[^e]`, `\x`) |
 | Expiration | `EXPIRE`, `PEXPIRE`, `PEXPIREAT`, `TTL`, `PTTL`, `PERSIST` |
-| Serveur | `DBSIZE`, `INFO` (section mémoire) |
+| Serveur | `DBSIZE`, `INFO` (section mémoire), `BGREWRITEAOF` |
 
 Les réponses et les messages d'erreur reprennent ceux de Redis 7 au mot près (`ERR wrong number of arguments for 'get' command`, `-OOM command not allowed when used memory > 'maxmemory'.`…).
 
@@ -157,6 +157,10 @@ docker run … ghcr.io/piotrgc/kv-go:v1.4 -bind 0.0.0.0 -appendfilename /data/ap
   - Le morceau de commande laissé par l'écriture ratée est retiré aussitôt : sinon, la commande suivante s'écrirait derrière et le journal deviendrait illisible.
   - Chaque écriture réessaie : tout repart seul quand le disque remarche. La panne et le retour sont affichés une fois chacun.
   - Un `fsync` raté est définitif jusqu'au redémarrage : Linux a pu oublier les octets en attente, et le `fsync` suivant dirait « OK » à tort.
+- **Réécriture du journal** (`BGREWRITEAOF`) : 1000 `INCR` deviennent un seul `SET`. Elle part aussi toute seule quand le journal atteint 64 Mio et a doublé depuis la dernière.
+  - Une photo des données est écrite dans un fichier temporaire. Pendant ce temps, les écritures vont dans l'ancien journal, et sa fin est recopiée dans le nouveau au dernier moment.
+  - `fsync` du fichier, renommage atomique, `fsync` du dossier : une coupure laisse soit l'ancien journal entier, soit le nouveau entier.
+  - Une réécriture ratée (disque plein) garde l'ancien et l'affiche. Un fichier temporaire abandonné est supprimé au démarrage.
 - **Le parser compte des octets, pas des caractères**, et ne réserve jamais d'un coup la taille annoncée par le client.
 
 ## Benchmark
@@ -194,7 +198,8 @@ Ce que ça montre :
 - **Écoute sur `127.0.0.1` par défaut, sans mot de passe** (pas de `AUTH`). Ne pas l'ouvrir au réseau tel quel : `-bind 0.0.0.0` est fait pour l'intérieur d'un conteneur, dont le port n'est publié que sur `127.0.0.1`.
 - **La page `/metrics` n'a pas de mot de passe non plus** : son port n'est jamais publié, seul Prometheus le lit, sur un réseau Docker interne.
 - **La mémoire des commandes en cours de lecture n'est pas comptée** dans `maxmemory` : au pire 1000 clients × 16 Mio. C'est à régler avant toute ouverture au réseau.
-- **Le journal ne fait que grossir** : il n'y a pas de réécriture (`BGREWRITEAOF`).
+- **Pendant une réécriture du journal**, la mémoire peut monter : les tables sont copiées, et les anciennes valeurs restent jusqu'à la fin. Ce n'est pas compté dans `maxmemory`. Il faut aussi la place pour les deux journaux sur le disque.
+- **La réécriture n'est testée que sous Linux** : Windows peut refuser de remplacer un fichier ouvert (l'ancien journal reste alors en service).
 - **Pas de** listes, hashes, ensembles, pub/sub, transactions, Lua, réplication ni RESP3.
 
 ## Tests
@@ -208,10 +213,11 @@ Plus de 210 tests, qui couvrent :
 - des tests en table pour le parser, et des tests d'intégration sur une vraie socket, avec les réponses vérifiées octet par octet ;
 - une fausse horloge pour l'expiration ;
 - des redémarrages simulés pour le journal, y compris 50 clients en parallèle ;
+- la réécriture du journal, coupée à chaque étape et pendant que 20 clients écrivent ;
 - une vraie panne d'écriture du journal, provoquée par une limite de taille de fichier du noyau (Linux) ;
 - trois cibles de fuzzing.
 
-Chaque règle importante a été vérifiée **par mutation** (on casse le code exprès, et un test doit échouer) : 121 mutations, toutes détectées. Chaque version a aussi été testée à la main avec le vrai `redis-cli`.
+Chaque règle importante a été vérifiée **par mutation** (on casse le code exprès, et un test doit échouer) : 140 mutations, toutes détectées. Chaque version a aussi été testée à la main avec le vrai `redis-cli`.
 
 ## Historique
 - **V0.0** : le parser RESP2, avec limites, refus stricts et fuzzing
@@ -225,3 +231,4 @@ Chaque règle importante a été vérifiée **par mutation** (on casse le code e
 - **V1.2** : métriques Prometheus (`-metrics-addr`), avec un mini serveur HTTP écrit à la main
 - **V1.3** : une erreur d'écriture du journal est affichée et les écritures sont refusées (`MISCONF`) jusqu'au retour du disque
 - **V1.4** : cette panne se voit dans `/metrics` (`kv_go_aof_write_failed`), avec la taille du journal
+- **V1.5** : réécriture du journal (`BGREWRITEAOF`, ou automatique à partir de 64 Mio), pour qu'il arrête de grossir sans fin
