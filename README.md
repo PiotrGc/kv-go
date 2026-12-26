@@ -60,7 +60,7 @@ L'image part de `scratch` : elle ne contient que le binaire et le dossier du jou
 
 ```sh
 docker run -d -p 127.0.0.1:6380:6380 --read-only --cap-drop ALL --security-opt no-new-privileges \
-  -v kv-go-data:/data ghcr.io/piotrgc/kv-go:v1.4
+  -v kv-go-data:/data ghcr.io/piotrgc/kv-go:v1.5
 ```
 
 Le journal vit dans le volume `kv-go-data` : il survit à la suppression du conteneur. **Publier le port sur `127.0.0.1` seulement** : kv-go n'a pas de mot de passe. `scripts/test-image.sh` vérifie tout ça sur une image construite, y compris l'arrêt propre et le rejeu dans un conteneur neuf.
@@ -96,7 +96,7 @@ Avec `-metrics-addr`, un second port sert `/metrics` au format texte de Promethe
 Aucune donnée du client n'entre dans une étiquette : ni clé, ni valeur, ni IP. Une commande inconnue compte dans `command="unknown"`, sans son nom : sinon, un client pourrait créer autant de séries qu'il le veut et faire tomber Prometheus. Les commandes rejouées depuis le journal au démarrage ne sont pas comptées : ce ne sont pas des commandes de clients.
 
 ```sh
-docker run … ghcr.io/piotrgc/kv-go:v1.4 -bind 0.0.0.0 -appendfilename /data/appendonly.aof -metrics-addr :9121
+docker run … ghcr.io/piotrgc/kv-go:v1.5 -bind 0.0.0.0 -appendfilename /data/appendonly.aof -metrics-addr :9121
 ```
 
 ## Architecture

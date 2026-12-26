@@ -195,3 +195,38 @@ func TestReecritureReponses(t *testing.T) {
 	c = connecter(t, lancer(t, &Server{DB: db}))
 	echanger(t, c, cmd("BGREWRITEAOF"), "-ERR Background append only file rewriting already in progress\r\n")
 }
+
+// TestCompatibiliteV14 : un journal tel que la V1.4 l'écrit est relu, puis réécrit. Le nouveau ne contient
+// que des SET et des PEXPIREAT à deux arguments, que toutes les versions depuis la V0.5 savent relire :
+// on peut donc revenir à l'ancienne version. (Essayé aussi avec le vrai binaire de la V1.4, à la main.)
+func TestCompatibiliteV14(t *testing.T) {
+	logs := ecouterLog(t)
+	path := filepath.Join(t.TempDir(), "appendonly.aof")
+	v14 := cmd("SET", "a", "x\r\ny") + cmd("INCRBY", "n", "1") + cmd("INCRBY", "n", "-3") +
+		cmd("SET", "t", "") + cmd("PEXPIREAT", "t", "99999999999999") +
+		cmd("SET", "p", "1") + cmd("PEXPIREAT", "p", "99999999999999") + cmd("PERSIST", "p") +
+		cmd("SET", "b", "1") + cmd("SET", "c", "1") + cmd("DEL", "b", "c")
+	if err := os.WriteFile(path, []byte(v14), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := &fausseHeure{t: time.Now()}
+	db := redemarrer(t, path, h)
+	attendu := map[string]string{
+		"a": `["SET" "a" "x\r\ny"]`, "n": `["SET" "n" "-2"]`, "p": `["SET" "p" "1"]`,
+		"t": `["SET" "t" ""]["PEXPIREAT" "t" "99999999999999"]`,
+	}
+	comparer(t, attendu, contenu(db))
+
+	_, fermer := session(t, db, path, aof.EverySec)
+	if err := db.OnRewrite(); err != nil {
+		t.Fatal(err)
+	}
+	attendreLog(t, logs, "journal réécrit", 1)
+	fermer()
+	aof.Load(path, func(args [][]byte) {
+		if nom := string(args[0]); len(args) != 3 || (nom != "SET" && nom != "PEXPIREAT") {
+			t.Errorf("commande %q dans le journal réécrit : la V1.4 pourrait mal la relire", args)
+		}
+	})
+	comparer(t, attendu, contenu(redemarrer(t, path, h)))
+}
