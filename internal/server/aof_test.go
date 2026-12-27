@@ -189,7 +189,7 @@ func TestRejeuOrdreConcurrent(t *testing.T) {
 func TestRienNEstEcritSiRienNeChange(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "appendonly.aof")
 	db := store.New()
-	db.MaxMemory = 100
+	db.MaxMemory = 200
 	addr, fermer := session(t, db, path, aof.Always)
 	c := connecter(t, addr)
 	echanger(t, c, cmd("SET", "a", "b"), "+OK\r\n") // la seule commande écrite

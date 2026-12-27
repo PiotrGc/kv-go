@@ -13,10 +13,13 @@ import "errors"
 // ErrOOM : l'écriture ferait dépasser MaxMemory. Le message est celui de Redis, mot pour mot.
 var ErrOOM = errors.New("command not allowed when used memory > 'maxmemory'.")
 
-// entryOverhead : une estimation de ce que coûte une clé en plus de ses octets (l'entrée de la map,
-// les en-têtes de la chaîne et de la tranche). Le compte reste approximatif : Go ne dit pas
-// exactement combien de mémoire occupe une entrée de map.
-const entryOverhead = 64
+// entryOverhead : une estimation de ce que coûte une clé en plus de ses octets. Mesuré en V1.6 : de 74 à
+// 113 octets (l'entrée de la map, plus ou moins pleine selon le moment, et les arrondis de Go), et 40 à
+// 60 de plus pour une clé avec échéance, qui est aussi dans la map expires.
+// shortcut: une seule valeur pour toutes les clés, entre les deux cas. L'écart avec le réel est de −40 %
+// à +35 % pour de toutes petites valeurs, et de moins de 10 % à partir de 600 octets. Compter les
+// échéances à part si cette précision ne suffit plus. Vérifié par TestMemoireCompteeProcheDuReel.
+const entryOverhead = 128
 
 // entrySize : la taille comptée pour une clé et sa valeur.
 func entrySize(key string, value []byte) int64 {

@@ -13,7 +13,6 @@ package resp
 
 import (
 	"bufio"
-	"bytes"
 	"io"
 	"strconv"
 	"strings"
@@ -26,6 +25,7 @@ const (
 	MaxBulk    = 8 << 20  // 8 Mio par argument
 	MaxCommand = 16 << 20 // 16 Mio pour toute la commande (sinon 1024 × 8 Mio = 8 Gio)
 	MaxLine    = 64 << 10 // 64 Kio pour une ligne d'en-tête (« *2 » ou « $3 »)
+	firstRead  = 4 << 10  // la première réservation pour un argument (voir readBulk)
 )
 
 // ProtocolError : le client a envoyé quelque chose qui n'est pas du RESP valide.
@@ -93,20 +93,44 @@ func readArgs(br *bufio.Reader, n int) ([][]byte, error) {
 			return nil, protoErr("command too big")
 		}
 
-		// io.CopyN remplit le tampon au fur et à mesure que les octets arrivent. On ne réserve pas
-		// d'un coup la taille annoncée : un client qui annonce 8 Mio sans rien envoyer ne coûte rien.
-		var buf bytes.Buffer
-		if _, err := io.CopyN(&buf, br, size+2); err != nil {
+		b, err := readBulk(br, int(size))
+		if err != nil {
 			return nil, unexpected(err)
 		}
-		b := buf.Bytes()
 		// La taille annoncée dit où finit l'argument : juste après, il doit y avoir \r\n.
-		if b[size] != '\r' || b[size+1] != '\n' {
+		// Peek regarde ces 2 octets sans les copier, Discard les consomme.
+		end, err := br.Peek(2)
+		if err != nil {
+			return nil, unexpected(err)
+		}
+		if string(end) != "\r\n" {
 			return nil, protoErr("expected CRLF")
 		}
-		args = append(args, b[:size])
+		br.Discard(2)
+		args = append(args, b)
 	}
 	return args, nil
+}
+
+// readBulk lit size octets. La tranche rendue fait exactement size octets, sans réserve : le store garde
+// celle d'une valeur telle quelle, et une place inutile échapperait au compte de maxmemory (V1.6).
+//
+// Le tampon commence petit et double au fur et à mesure que les octets arrivent. On ne réserve jamais
+// d'un coup la taille annoncée : un client qui annonce 8 Mio sans rien envoyer ne coûte que firstRead.
+func readBulk(br *bufio.Reader, size int) ([]byte, error) {
+	b := make([]byte, min(size, firstRead))
+	for n := 0; ; {
+		// io.ReadFull remplit b[n:] en entier, ou rend une erreur.
+		if _, err := io.ReadFull(br, b[n:]); err != nil {
+			return nil, err
+		}
+		if n = len(b); n == size {
+			return b, nil
+		}
+		bigger := make([]byte, min(size, 2*n))
+		copy(bigger, b)
+		b = bigger
+	}
 }
 
 // readLine lit une ligne terminée par \r\n et la rend sans le \r\n.

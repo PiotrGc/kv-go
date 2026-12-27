@@ -87,7 +87,7 @@ func TestCompteurOOM(t *testing.T) {
 // TestSansCompteurs : sans compteurs branchés (nil), expirer et refuser marchent comme avant.
 func TestSansCompteurs(t *testing.T) {
 	s, h := nouveau()
-	s.MaxMemory = 100
+	s.MaxMemory = 200 // assez pour « a », pas pour « b »
 	s.SetOpt("a", []byte("1"), SetOptions{ExpireAt: dans(h, time.Second)})
 	h.avancer(2 * time.Second)
 	if _, ok := s.Get("a"); ok {

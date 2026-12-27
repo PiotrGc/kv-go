@@ -5,7 +5,9 @@ package resp
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"io"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -160,5 +162,41 @@ func TestLigneTropLongue(t *testing.T) {
 	}
 	if src.n > MaxLine+4096 {
 		t.Fatalf("%d octets lus pour refuser la ligne, attendu au plus %d", src.n, MaxLine+4096)
+	}
+}
+
+// TestAnnonceSansEnvoi : un client annonce 8 Mio et n'envoie presque rien. Le parser ne doit réserver
+// qu'en proportion de ce qui est vraiment arrivé, sinon 1000 clients coûteraient 8 Gio.
+func TestAnnonceSansEnvoi(t *testing.T) {
+	for _, recu := range []int{0, 100, 100_000} {
+		req := "*1\r\n$8388608\r\n" + strings.Repeat("a", recu)
+		br := NewReader(strings.NewReader(req))
+		var avant, apres runtime.MemStats
+		runtime.ReadMemStats(&avant)
+		_, err := ReadCommand(br)
+		runtime.ReadMemStats(&apres)
+		if err != io.ErrUnexpectedEOF {
+			t.Fatalf("%d octets reçus sur 8 Mio : erreur %v, attendu %v", recu, err, io.ErrUnexpectedEOF)
+		}
+		// TotalAlloc compte tout ce qui a été réservé, même déjà rendu : les agrandissements successifs
+		// (4 + 8 + 16… Kio) font au plus 4 fois ce qui est arrivé.
+		if reserve := apres.TotalAlloc - avant.TotalAlloc; reserve > uint64(16<<10+4*recu) {
+			t.Errorf("%d octets reçus sur 8 Mio annoncés : %d octets réservés", recu, reserve)
+		}
+	}
+}
+
+// TestArgumentSansReserve : un argument rendu par le parser ne garde pas de place inutile, car le store
+// conserve cette tranche telle quelle.
+func TestArgumentSansReserve(t *testing.T) {
+	for _, taille := range []int{0, 1, 3, 40, 511, 4095, 4096, 4097, 8192, 8193, 100_000, 1 << 20, MaxBulk} {
+		val := strings.Repeat("a", taille-min(taille, 1)) + strings.Repeat("z", min(taille, 1))
+		args, err := ReadCommand(NewReader(strings.NewReader(fmt.Sprintf("*1\r\n$%d\r\n%s\r\n", taille, val))))
+		if err != nil || string(args[0]) != val {
+			t.Fatalf("argument de %d octets mal relu (erreur %v)", taille, err)
+		}
+		if cap(args[0]) != taille {
+			t.Errorf("argument de %d octets : %d octets réservés", taille, cap(args[0]))
+		}
 	}
 }

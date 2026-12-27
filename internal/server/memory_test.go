@@ -33,7 +33,7 @@ func TestMemoirePleine(t *testing.T) {
 // l'erreur OOM (et pas « ERR »).
 func TestIncrMemoirePleine(t *testing.T) {
 	db := store.New()
-	db.MaxMemory = 100 // « a = b » compte 66 octets, une seconde clé ne tient pas
+	db.MaxMemory = 200 // « a = b » compte 130 octets, une seconde clé ne tient pas
 	c := connecter(t, lancer(t, &Server{DB: db}))
 	echanger(t, c, cmd("SET", "a", "b"), "+OK\r\n")
 	echanger(t, c, cmd("INCR", "nouveau"), "-OOM command not allowed when used memory > 'maxmemory'.\r\n")
@@ -45,7 +45,7 @@ func TestInfoMemoire(t *testing.T) {
 	db.MaxMemory = 1000
 	c := connecter(t, lancer(t, &Server{DB: db}))
 	echanger(t, c, cmd("SET", "a", "b"), "+OK\r\n")
-	info := "# Memory\r\nused_memory:66\r\nmaxmemory:1000\r\n"
+	info := "# Memory\r\nused_memory:130\r\nmaxmemory:1000\r\n"
 	echanger(t, c, cmd("INFO"), "$"+strconv.Itoa(len(info))+"\r\n"+info+"\r\n")
 	echanger(t, c, cmd("INFO", "memory"), "$"+strconv.Itoa(len(info))+"\r\n"+info+"\r\n")
 }
