@@ -24,6 +24,7 @@ type command struct {
 var commands = map[string]command{
 	"PING":   {arity: -1, run: ping},
 	"ECHO":   {arity: 2, run: echo},
+	"AUTH":   {arity: -2, run: authUnused}, // V1.8 (auth.go) : handleConn la traite s'il y a un mot de passe
 	"SET":    {arity: -3, run: set},
 	"GET":    {arity: 2, run: get},
 	"DEL":    {arity: -2, run: del},

@@ -16,6 +16,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -38,6 +39,9 @@ type Server struct {
 	// MaxClients : nombre maximum de clients connectés en même temps. Au-delà, le nouveau client
 	// reçoit « -ERR max number of clients reached » et il est fermé, comme avec Redis.
 	MaxClients int
+	// Password : le mot de passe que chaque client doit donner avec AUTH avant toute autre commande (V1.8,
+	// voir auth.go). Vide = aucun.
+	Password string
 	// ReadTimeout : temps maximum pour recevoir une commande, à partir de son premier octet.
 	// Un client qui commence une commande sans la finir est coupé (attaque slowloris).
 	ReadTimeout time.Duration
@@ -138,6 +142,7 @@ func (s *Server) handleConn(conn net.Conn) {
 	// délai d'écriture à chaque envoi, y compris quand bw se vide tout seul parce qu'il est plein.
 	bw := bufio.NewWriterSize(&deadlineConn{conn, valeur(s.WriteTimeout, DefaultWriteTimeout)}, 16<<10)
 
+	authenticated := s.Password == ""
 	for {
 		// Attente de la commande suivante, sans limite de temps. Ordre important : on retire le délai
 		// PUIS on regarde closing. Si Shutdown passe juste avant, on voit closing ; s'il passe juste
@@ -153,7 +158,11 @@ func (s *Server) handleConn(conn net.Conn) {
 
 		// Le premier octet est là : la commande entière doit arriver avant ReadTimeout.
 		conn.SetReadDeadline(time.Now().Add(valeur(s.ReadTimeout, DefaultReadTimeout)))
-		args, err := resp.ReadCommand(br)
+		read := resp.ReadCommand
+		if !authenticated {
+			read = resp.ReadUnauthenticated // de toutes petites limites tant que le client est un inconnu
+		}
+		args, err := read(br)
 		if err != nil {
 			// errors.As : l'erreur est-elle une *resp.ProtocolError ? Si oui, pe pointe dessus.
 			var pe *resp.ProtocolError
@@ -165,7 +174,15 @@ func (s *Server) handleConn(conn net.Conn) {
 			return // sinon : client parti en pleine commande, ou délai dépassé
 		}
 		s.Metrics.commande(args[0])
-		execute(s.DB, bw, args)
+		switch {
+		case s.Password != "" && strings.EqualFold(string(args[0]), "AUTH"):
+			// Comme Redis, un AUTH raté ne retire pas l'accès déjà obtenu.
+			authenticated = s.auth(bw, args) || authenticated
+		case !authenticated:
+			resp.WriteError(bw, errNoAuth)
+		default:
+			execute(s.DB, bw, args)
+		}
 
 		// Pipelining : si d'autres commandes sont déjà arrivées (Buffered > 0), on les traite avant
 		// d'envoyer. 1000 PING reçus d'un coup partent ainsi en quelques envois au lieu de 1000.

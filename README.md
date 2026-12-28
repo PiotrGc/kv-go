@@ -45,7 +45,8 @@ redis-cli -p 6380 GET salut
 | Option | Défaut | Rôle |
 |---|---|---|
 | `-port` | `6380` | port d'écoute (6380 et non 6379, pour ne jamais gêner un vrai Redis) |
-| `-bind` | `127.0.0.1` | adresse IP d'écoute. `0.0.0.0` seulement dans un conteneur : il n'y a pas de mot de passe |
+| `-bind` | `127.0.0.1` | adresse IP d'écoute. `0.0.0.0` seulement dans un conteneur : rien n'est chiffré |
+| `-password-file` | vide (aucun) | fichier qui contient le mot de passe à donner avec `AUTH` (une ligne, 12 caractères au moins) |
 | `-maxmemory` | `256mb` | limite des données (`kb`, `mb`, `gb` ; `0` = sans limite) |
 | `-maxmemory-policy` | `noeviction` | mémoire pleine : `noeviction` refuse les écritures, `allkeys-lru` efface les clés les moins récemment utilisées (pour un cache seulement) |
 | `-appendonly` | `true` | garder les données dans un journal, rejoué au démarrage |
@@ -64,13 +65,13 @@ docker run -d -p 127.0.0.1:6380:6380 --read-only --cap-drop ALL --security-opt n
   -v kv-go-data:/data ghcr.io/piotrgc/kv-go:v1.6
 ```
 
-Le journal vit dans le volume `kv-go-data` : il survit à la suppression du conteneur. **Publier le port sur `127.0.0.1` seulement** : kv-go n'a pas de mot de passe. `scripts/test-image.sh` vérifie tout ça sur une image construite, y compris l'arrêt propre et le rejeu dans un conteneur neuf.
+Le journal vit dans le volume `kv-go-data` : il survit à la suppression du conteneur. **Publier le port sur `127.0.0.1` seulement** : par défaut, kv-go n'a pas de mot de passe, et rien n'est chiffré. Pour en mettre un, monter un fichier et ajouter `-password-file` : le compte 65534 doit pouvoir le lire. `scripts/test-image.sh` vérifie tout ça sur une image construite, y compris l'arrêt propre et le rejeu dans un conteneur neuf.
 
 ## Commandes
 
 | Groupe | Commandes |
 |---|---|
-| Connexion | `PING`, `ECHO` |
+| Connexion | `PING`, `ECHO`, `AUTH` |
 | Chaînes | `SET` (avec `EX`, `PX`, `NX`, `XX`), `GET`, `DEL`, `EXISTS`, `INCR`, `DECR`, `INCRBY`, `KEYS` (motifs `*`, `?`, `[a-c]`, `[^e]`, `\x`) |
 | Expiration | `EXPIRE`, `PEXPIRE`, `PEXPIREAT`, `TTL`, `PTTL`, `PERSIST` |
 | Serveur | `DBSIZE`, `INFO` (section mémoire), `BGREWRITEAOF` |
@@ -93,6 +94,7 @@ Avec `-metrics-addr`, un second port sert `/metrics` au format texte de Promethe
 | `kv_go_aof_size_bytes` | jauge | la taille du journal |
 | `kv_go_oom_rejections_total` | compteur | écritures refusées avec l'erreur OOM |
 | `kv_go_evicted_keys_total` | compteur | clés effacées pour faire de la place (`allkeys-lru`) |
+| `kv_go_auth_failures_total` | compteur | mots de passe refusés |
 | `process_start_time_seconds`, `go_goroutines`, `go_memstats_heap_alloc_bytes` | jauges | le processus |
 
 Aucune donnée du client n'entre dans une étiquette : ni clé, ni valeur, ni IP. Une commande inconnue compte dans `command="unknown"`, sans son nom : sinon, un client pourrait créer autant de séries qu'il le veut et faire tomber Prometheus. Les commandes rejouées depuis le journal au démarrage ne sont pas comptées : ce ne sont pas des commandes de clients.
@@ -198,9 +200,10 @@ Ce que ça montre :
 
 ## Sécurité et limites
 
-- **Écoute sur `127.0.0.1` par défaut, sans mot de passe** (pas de `AUTH`). Ne pas l'ouvrir au réseau tel quel : `-bind 0.0.0.0` est fait pour l'intérieur d'un conteneur, dont le port n'est publié que sur `127.0.0.1`.
+- **Écoute sur `127.0.0.1` par défaut, sans mot de passe.** Avec `-password-file`, chaque connexion doit donner le mot de passe avant toute autre commande (`AUTH`, réponses `NOAUTH` et `WRONGPASS` de Redis). Il est comparé en temps constant et n'apparaît ni dans les logs, ni dans le journal, ni dans `/metrics`.
+- **Même avec un mot de passe, ne pas l'ouvrir au réseau** : rien n'est chiffré, il passerait en clair. Rien ne ralentit non plus les essais, d'où les 12 caractères au moins. `-bind 0.0.0.0` est fait pour l'intérieur d'un conteneur, dont le port n'est publié que sur `127.0.0.1`.
 - **La page `/metrics` n'a pas de mot de passe non plus** : son port n'est jamais publié, seul Prometheus le lit, sur un réseau Docker interne.
-- **La mémoire des commandes en cours de lecture n'est pas comptée** dans `maxmemory` : au pire 1000 clients × 16 Mio. C'est à régler avant toute ouverture au réseau.
+- **La mémoire des commandes en cours de lecture n'est pas comptée** dans `maxmemory` : au pire 1000 clients × 16 Mio. Un client qui n'a pas donné le mot de passe est limité à 10 arguments de 16 Kio, comme chez Redis. C'est à régler avant toute ouverture au réseau.
 - **La mémoire du processus dépasse `maxmemory`** : le ramasse-miettes de Go garde de la marge. Avec `-maxmemory 128mb` et `GOMEMLIMIT=320MiB`, le pic mesuré est de 321 Mio, réécriture du journal comprise. Prévoir trois fois `maxmemory` pour le conteneur, et `GOMEMLIMIT` un peu en dessous.
 - **Avec `allkeys-lru`, les heures d'utilisation ne sont pas dans le journal** : après un redémarrage, toutes les clés rejouées ont le même âge, et les premières effacées sont prises au hasard. Elles ne sont pas comptées non plus dans `maxmemory` (quelques dizaines d'octets par clé).
 - **Pendant une réécriture du journal**, la mémoire peut monter : les tables sont copiées, et les anciennes valeurs restent jusqu'à la fin. Ce n'est pas compté dans `maxmemory`. Il faut aussi la place pour les deux journaux sur le disque.
@@ -222,7 +225,7 @@ Plus de 215 tests, qui couvrent :
 - une vraie panne d'écriture du journal, provoquée par une limite de taille de fichier du noyau (Linux) ;
 - trois cibles de fuzzing.
 
-Chaque règle importante a été vérifiée **par mutation** (on casse le code exprès, et un test doit échouer) : 159 mutations, toutes détectées. Chaque version a aussi été testée à la main avec le vrai `redis-cli`.
+Chaque règle importante a été vérifiée **par mutation** (on casse le code exprès, et un test doit échouer) : 171 mutations, toutes détectées. Chaque version a aussi été testée à la main avec le vrai `redis-cli`.
 
 ## Historique
 - **V0.0** : le parser RESP2, avec limites, refus stricts et fuzzing
@@ -239,3 +242,4 @@ Chaque règle importante a été vérifiée **par mutation** (on casse le code e
 - **V1.5** : réécriture du journal (`BGREWRITEAOF`, ou automatique à partir de 64 Mio), pour qu'il arrête de grossir sans fin
 - **V1.6** : une petite valeur n'occupe plus 1 Kio, et `maxmemory` compte à peu près la mémoire réelle
 - **V1.7** : éviction LRU au choix (`-maxmemory-policy allkeys-lru`), pour servir de cache
+- **V1.8** : mot de passe au choix (`-password-file`, commande `AUTH`), et petites limites pour un client inconnu

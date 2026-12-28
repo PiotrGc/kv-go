@@ -133,6 +133,27 @@ grep -q '^kv_go_commands_total{command="get"} 1$' "$tmp/metrics" && ! grep -q 'c
   && grep -q '^kv_go_keys 1$' "$tmp/metrics"
 verifier "rejeu du journal non compté dans les commandes" $?
 
+# 8. Le mot de passe (V1.8), donné par un fichier monté en lecture seule : la donnée du volume n'est plus
+#    lisible sans lui. Chaque appel de resp ouvre une connexion neuve, donc pas authentifiée.
+docker rm -f "$nom" >/dev/null
+head -c 18 /dev/urandom | base64 > "$tmp/mdp"
+chmod 644 "$tmp/mdp" # lu par nobody dans le conteneur
+docker run -d --name "$nom" -p "127.0.0.1:$port:6380" --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -v "$volume:/data" -v "$tmp/mdp:/run/secrets/mdp:ro" "$image" \
+  -bind 0.0.0.0 -appendfilename /data/appendonly.aof -password-file /run/secrets/mdp >/dev/null
+reponse=""
+for _ in $(seq 50); do
+  reponse=$(resp GET compteur 2>/dev/null)
+  [ -n "$reponse" ] && break
+  sleep 0.1
+done
+[ "$reponse" = "NOAUTH Authentication required." ]
+verifier "avec -password-file : GET refusé sans AUTH" $?
+[ "$(resp AUTH "$(cat "$tmp/mdp")")" = "OK" ] && [[ $(resp AUTH faux) == WRONGPASS* ]]
+verifier "AUTH : le bon mot de passe est accepté, un faux est refusé" $?
+! docker logs "$nom" 2>&1 | grep -qF "$(cat "$tmp/mdp")"
+verifier "le mot de passe n'est pas dans les logs" $?
+
 echo
 echo "$echecs échec(s)."
 exit "$echecs"

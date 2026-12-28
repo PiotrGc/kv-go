@@ -29,5 +29,6 @@ VOLUME ["/data"]
 EXPOSE 6380
 ENTRYPOINT ["/kv-go"]
 # -bind 0.0.0.0 : écouter sur les interfaces DU CONTENEUR (127.0.0.1 y désigne le conteneur lui-même).
-# kv-go n'a pas de mot de passe : ne publier ce port que sur 127.0.0.1, jamais sur le réseau.
+# Sans mot de passe par défaut (voir -password-file), et jamais chiffré : ne publier ce port que sur
+# 127.0.0.1, jamais sur le réseau.
 CMD ["-bind", "0.0.0.0", "-appendfilename", "/data/appendonly.aof"]

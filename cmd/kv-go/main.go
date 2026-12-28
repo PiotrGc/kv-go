@@ -30,13 +30,14 @@ const shutdownTimeout = 5 * time.Second
 func main() {
 	// 6380 et non 6379 (le port de Redis) : on ne se bat jamais avec un vrai Redis lancé à côté.
 	port := flag.Int("port", 6380, "port d'écoute (1 à 65535)")
-	bind := flag.String("bind", "127.0.0.1", "adresse IP d'écoute (0.0.0.0 = toutes les interfaces, seulement dans un conteneur : il n'y a pas de mot de passe)")
+	bind := flag.String("bind", "127.0.0.1", "adresse IP d'écoute (0.0.0.0 = toutes les interfaces, seulement dans un conteneur : rien n'est chiffré)")
 	maxClients := flag.Int("max-clients", server.DefaultMaxClients, "nombre maximum de clients connectés")
 	maxMemory := flag.String("maxmemory", "256mb", "limite de mémoire des données (ex. 512kb, 256mb, 1gb ; 0 = sans limite)")
 	maxMemoryPolicy := flag.String("maxmemory-policy", "noeviction", "quand la mémoire est pleine : noeviction (refuser les écritures) ou allkeys-lru (effacer les clés les moins récemment utilisées, pour un cache)")
 	appendOnly := flag.Bool("appendonly", true, "garder les données dans un journal, rejoué au démarrage")
 	appendFile := flag.String("appendfilename", "appendonly.aof", "fichier du journal")
 	appendFsync := flag.String("appendfsync", "everysec", "écriture sur le disque : always, everysec ou no")
+	passwordFile := flag.String("password-file", "", "lire dans ce fichier (une ligne, 12 caractères au moins) le mot de passe que les clients donnent avec AUTH ; vide = aucun")
 	metricsAddr := flag.String("metrics-addr", "", "adresse de la page /metrics pour Prometheus (ex. :9121 dans un conteneur) ; vide = désactivée. Sans mot de passe : ce port ne doit jamais être publié")
 	flag.Parse()
 	limit, err := parseSize(*maxMemory)
@@ -59,6 +60,13 @@ func main() {
 	addr, err := listenAddr(*bind, *port)
 	if err != nil {
 		log.Fatal(err)
+	}
+
+	password := ""
+	if *passwordFile != "" {
+		if password, err = readPassword(*passwordFile); err != nil {
+			log.Fatalf("mot de passe : %v", err) // jamais de démarrage sans protection quand elle est demandée
+		}
 	}
 
 	db := store.New()
@@ -91,17 +99,18 @@ func main() {
 	}
 
 	// Par défaut 127.0.0.1 : joignable depuis ce PC, jamais depuis le réseau. Sans mot de passe,
-	// n'importe quel appareil du Wi-Fi pourrait sinon lire et écrire les données. Dans un conteneur,
+	// n'importe quel appareil du Wi-Fi pourrait sinon lire et écrire les données, et avec, il passerait en
+	// clair. Dans un conteneur,
 	// -bind 0.0.0.0 est nécessaire (127.0.0.1 y désigne le conteneur lui-même), et c'est la publication
 	// du port (-p 127.0.0.1:6380:6380) qui garde l'accès sur la machine.
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Fatalf("impossible d'écouter sur %s : %v", addr, err)
 	}
-	log.Printf("kv-go écoute sur %s (maxmemory %s %s, appendonly %v, appendfsync %s) — Ctrl+C pour arrêter",
-		addr, *maxMemory, *maxMemoryPolicy, *appendOnly, *appendFsync)
+	log.Printf("kv-go écoute sur %s (maxmemory %s %s, appendonly %v, appendfsync %s, mot de passe %v) — Ctrl+C pour arrêter",
+		addr, *maxMemory, *maxMemoryPolicy, *appendOnly, *appendFsync, password != "")
 
-	srv := &server.Server{DB: db, MaxClients: *maxClients}
+	srv := &server.Server{DB: db, MaxClients: *maxClients, Password: password}
 
 	// Les métriques, seulement avec -metrics-addr, et APRÈS le rejeu du journal : les commandes rejouées
 	// ne sont pas des commandes de clients, et le rejeu peut changer db.MaxMemory. Sans l'option,

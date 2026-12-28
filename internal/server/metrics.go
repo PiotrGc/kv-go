@@ -19,6 +19,7 @@ type Metrics struct {
 	commandes *metrics.CounterVec // {command}
 	connectes *metrics.Gauge
 	refuses   *metrics.Counter
+	auths     *metrics.Counter
 }
 
 // NewMetrics enregistre les métriques du serveur et du store db dans r. À appeler avant Serve, et
@@ -30,6 +31,8 @@ func NewMetrics(r *metrics.Registry, db *store.Store) *Metrics {
 		connectes: r.Gauge("kv_go_clients_connected", "Clients connectés."),
 		refuses: r.Counter("kv_go_clients_rejected_total",
 			"Clients refusés parce que max-clients était atteint."),
+		auths: r.Counter("kv_go_auth_failures_total",
+			"Mots de passe refusés (commande AUTH)."),
 	}
 	r.GaugeFunc("kv_go_keys", "Clés en mémoire, y compris les clés expirées pas encore supprimées.",
 		func() float64 { return float64(db.Len()) })
@@ -87,4 +90,11 @@ func (m *Metrics) refus() {
 		return
 	}
 	m.refuses.Inc()
+}
+
+func (m *Metrics) authRatee() {
+	if m == nil {
+		return
+	}
+	m.auths.Inc()
 }
