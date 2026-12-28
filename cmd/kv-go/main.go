@@ -33,6 +33,7 @@ func main() {
 	bind := flag.String("bind", "127.0.0.1", "adresse IP d'écoute (0.0.0.0 = toutes les interfaces, seulement dans un conteneur : il n'y a pas de mot de passe)")
 	maxClients := flag.Int("max-clients", server.DefaultMaxClients, "nombre maximum de clients connectés")
 	maxMemory := flag.String("maxmemory", "256mb", "limite de mémoire des données (ex. 512kb, 256mb, 1gb ; 0 = sans limite)")
+	maxMemoryPolicy := flag.String("maxmemory-policy", "noeviction", "quand la mémoire est pleine : noeviction (refuser les écritures) ou allkeys-lru (effacer les clés les moins récemment utilisées, pour un cache)")
 	appendOnly := flag.Bool("appendonly", true, "garder les données dans un journal, rejoué au démarrage")
 	appendFile := flag.String("appendfilename", "appendonly.aof", "fichier du journal")
 	appendFsync := flag.String("appendfsync", "everysec", "écriture sur le disque : always, everysec ou no")
@@ -41,6 +42,9 @@ func main() {
 	limit, err := parseSize(*maxMemory)
 	if err != nil {
 		log.Fatalf("maxmemory invalide : %v", err)
+	}
+	if *maxMemoryPolicy != "noeviction" && *maxMemoryPolicy != "allkeys-lru" {
+		log.Fatalf("maxmemory-policy invalide %q : noeviction ou allkeys-lru", *maxMemoryPolicy)
 	}
 	policy, err := aof.ParsePolicy(*appendFsync)
 	if err != nil {
@@ -59,6 +63,7 @@ func main() {
 
 	db := store.New()
 	db.MaxMemory = limit
+	db.EvictLRU = *maxMemoryPolicy == "allkeys-lru" // avant le rejeu : les clés rejouées ont aussi leur heure
 
 	// Le journal est rejoué AVANT d'ouvrir la socket : un client ne voit jamais des données à moitié
 	// rechargées. Puis on le rouvre en ajout, et le store y écrit chaque écriture (Attach).
@@ -93,8 +98,8 @@ func main() {
 	if err != nil {
 		log.Fatalf("impossible d'écouter sur %s : %v", addr, err)
 	}
-	log.Printf("kv-go écoute sur %s (maxmemory %s, appendonly %v, appendfsync %s) — Ctrl+C pour arrêter",
-		addr, *maxMemory, *appendOnly, *appendFsync)
+	log.Printf("kv-go écoute sur %s (maxmemory %s %s, appendonly %v, appendfsync %s) — Ctrl+C pour arrêter",
+		addr, *maxMemory, *maxMemoryPolicy, *appendOnly, *appendFsync)
 
 	srv := &server.Server{DB: db, MaxClients: *maxClients}
 

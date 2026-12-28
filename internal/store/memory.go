@@ -5,7 +5,8 @@
 // Pourquoi : un serveur en mémoire peut être rempli jusqu'à ce que le PC n'ait plus de RAM. Il
 // devient alors très lent (le système écrit la RAM sur le disque), puis le programme est tué.
 // Comme la politique « noeviction » de Redis : au-delà de la limite, les écritures sont refusées,
-// et les lectures et suppressions continuent. On ne choisit jamais de clé à effacer à la place.
+// et les lectures et suppressions continuent. Effacer d'autres clés à la place est un choix à faire
+// exprès (EvictLRU, dans evict.go).
 package store
 
 import "errors"

@@ -47,6 +47,7 @@ redis-cli -p 6380 GET salut
 | `-port` | `6380` | port d'écoute (6380 et non 6379, pour ne jamais gêner un vrai Redis) |
 | `-bind` | `127.0.0.1` | adresse IP d'écoute. `0.0.0.0` seulement dans un conteneur : il n'y a pas de mot de passe |
 | `-maxmemory` | `256mb` | limite des données (`kb`, `mb`, `gb` ; `0` = sans limite) |
+| `-maxmemory-policy` | `noeviction` | mémoire pleine : `noeviction` refuse les écritures, `allkeys-lru` efface les clés les moins récemment utilisées (pour un cache seulement) |
 | `-appendonly` | `true` | garder les données dans un journal, rejoué au démarrage |
 | `-appendfilename` | `appendonly.aof` | fichier du journal |
 | `-appendfsync` | `everysec` | écriture sur le disque : `always`, `everysec` ou `no` |
@@ -91,6 +92,7 @@ Avec `-metrics-addr`, un second port sert `/metrics` au format texte de Promethe
 | `kv_go_aof_write_failed` | jauge | 1 si la dernière écriture du journal a raté (disque plein…) : les écritures des clients sont refusées |
 | `kv_go_aof_size_bytes` | jauge | la taille du journal |
 | `kv_go_oom_rejections_total` | compteur | écritures refusées avec l'erreur OOM |
+| `kv_go_evicted_keys_total` | compteur | clés effacées pour faire de la place (`allkeys-lru`) |
 | `process_start_time_seconds`, `go_goroutines`, `go_memstats_heap_alloc_bytes` | jauges | le processus |
 
 Aucune donnée du client n'entre dans une étiquette : ni clé, ni valeur, ni IP. Une commande inconnue compte dans `command="unknown"`, sans son nom : sinon, un client pourrait créer autant de séries qu'il le veut et faire tomber Prometheus. Les commandes rejouées depuis le journal au démarrage ne sont pas comptées : ce ne sont pas des commandes de clients.
@@ -151,7 +153,8 @@ docker run … ghcr.io/piotrgc/kv-go:v1.6 -bind 0.0.0.0 -appendfilename /data/ap
 - **Pipelining.** Tant que d'autres commandes attendent dans le tampon de lecture, les réponses s'accumulent, puis elles partent ensemble. Le débit passe ainsi de ~49 000 à ~707 000 PING/s avec 16 commandes par envoi.
 - **Les valeurs ne sont jamais modifiées sur place**, seulement remplacées. Un GET peut donc envoyer sa valeur après avoir rendu le verrou.
 - **Expiration à la Redis** : paresseuse (exacte, mais ne voit que ce qu'on touche) et active, par échantillons de 20 clés. On recommence aussitôt si plus d'un quart avaient expiré.
-- **Limite de mémoire de type `noeviction`.** Une écriture qui ferait dépasser `maxmemory` est refusée. Les lectures et les suppressions continuent. Le compte est une estimation : la taille de la clé et de la valeur, plus 128 octets par clé. Un test la compare à la mémoire vraiment gardée.
+- **Limite de mémoire de type `noeviction`** par défaut. Une écriture qui ferait dépasser `maxmemory` est refusée. Les lectures et les suppressions continuent. Le compte est une estimation : la taille de la clé et de la valeur, plus 128 octets par clé. Un test la compare à la mémoire vraiment gardée.
+- **Éviction LRU approchée** (`allkeys-lru`), comme Redis : chaque clé garde son heure de dernière utilisation, et on efface la plus ancienne parmi 10 prises au hasard. Un LRU exact modifierait une liste à chaque GET, donc sous le verrou exclusif, et les lectures ne passeraient plus en parallèle. Chaque clé effacée laisse un `DEL` dans le journal. Une valeur plus grande que toute la limite est refusée sans rien effacer.
 - **Journal AOF écrit sous le verrou du store**, donc dans l'ordre exact des écritures. Il contient l'*effet* de chaque commande sous une forme rejouable à tout moment : les échéances en heure absolue (`PEXPIREAT`), et les expirations sous la forme d'un `DEL`. Le rejeu se fait « temps arrêté », comme Redis pendant le chargement.
 - **Le journal d'abord, la mémoire ensuite.** Si le journal ne s'écrit plus (disque plein), la commande est refusée avec `-MISCONF Errors writing to the AOF file: …` et rien ne change en mémoire ; les lectures continuent. Un `OK` veut donc dire « c'est dans le journal ».
   - Le morceau de commande laissé par l'écriture ratée est retiré aussitôt : sinon, la commande suivante s'écrirait derrière et le journal deviendrait illisible.
@@ -199,6 +202,7 @@ Ce que ça montre :
 - **La page `/metrics` n'a pas de mot de passe non plus** : son port n'est jamais publié, seul Prometheus le lit, sur un réseau Docker interne.
 - **La mémoire des commandes en cours de lecture n'est pas comptée** dans `maxmemory` : au pire 1000 clients × 16 Mio. C'est à régler avant toute ouverture au réseau.
 - **La mémoire du processus dépasse `maxmemory`** : le ramasse-miettes de Go garde de la marge. Avec `-maxmemory 128mb` et `GOMEMLIMIT=320MiB`, le pic mesuré est de 321 Mio, réécriture du journal comprise. Prévoir trois fois `maxmemory` pour le conteneur, et `GOMEMLIMIT` un peu en dessous.
+- **Avec `allkeys-lru`, les heures d'utilisation ne sont pas dans le journal** : après un redémarrage, toutes les clés rejouées ont le même âge, et les premières effacées sont prises au hasard. Elles ne sont pas comptées non plus dans `maxmemory` (quelques dizaines d'octets par clé).
 - **Pendant une réécriture du journal**, la mémoire peut monter : les tables sont copiées, et les anciennes valeurs restent jusqu'à la fin. Ce n'est pas compté dans `maxmemory`. Il faut aussi la place pour les deux journaux sur le disque.
 - **La réécriture n'est testée que sous Linux** : Windows peut refuser de remplacer un fichier ouvert (l'ancien journal reste alors en service).
 - **Pas de** listes, hashes, ensembles, pub/sub, transactions, Lua, réplication ni RESP3.
@@ -210,7 +214,7 @@ go test -race ./...                                           # -race demande cg
 go test -fuzz=FuzzReadCommand -fuzztime=60s ./internal/resp/
 ```
 
-Plus de 210 tests, qui couvrent :
+Plus de 215 tests, qui couvrent :
 - des tests en table pour le parser, et des tests d'intégration sur une vraie socket, avec les réponses vérifiées octet par octet ;
 - une fausse horloge pour l'expiration ;
 - des redémarrages simulés pour le journal, y compris 50 clients en parallèle ;
@@ -218,7 +222,7 @@ Plus de 210 tests, qui couvrent :
 - une vraie panne d'écriture du journal, provoquée par une limite de taille de fichier du noyau (Linux) ;
 - trois cibles de fuzzing.
 
-Chaque règle importante a été vérifiée **par mutation** (on casse le code exprès, et un test doit échouer) : 149 mutations, toutes détectées. Chaque version a aussi été testée à la main avec le vrai `redis-cli`.
+Chaque règle importante a été vérifiée **par mutation** (on casse le code exprès, et un test doit échouer) : 159 mutations, toutes détectées. Chaque version a aussi été testée à la main avec le vrai `redis-cli`.
 
 ## Historique
 - **V0.0** : le parser RESP2, avec limites, refus stricts et fuzzing
@@ -234,3 +238,4 @@ Chaque règle importante a été vérifiée **par mutation** (on casse le code e
 - **V1.4** : cette panne se voit dans `/metrics` (`kv_go_aof_write_failed`), avec la taille du journal
 - **V1.5** : réécriture du journal (`BGREWRITEAOF`, ou automatique à partir de 64 Mio), pour qu'il arrête de grossir sans fin
 - **V1.6** : une petite valeur n'occupe plus 1 Kio, et `maxmemory` compte à peu près la mémoire réelle
+- **V1.7** : éviction LRU au choix (`-maxmemory-policy allkeys-lru`), pour servir de cache

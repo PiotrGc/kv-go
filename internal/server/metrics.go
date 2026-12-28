@@ -40,6 +40,8 @@ func NewMetrics(r *metrics.Registry, db *store.Store) *Metrics {
 	db.Expired = r.Counter("kv_go_expired_keys_total", "Clés supprimées parce qu'elles avaient expiré.")
 	db.OOMRejections = r.Counter("kv_go_oom_rejections_total",
 		"Écritures refusées parce que maxmemory serait dépassée.")
+	db.Evicted = r.Counter("kv_go_evicted_keys_total",
+		"Clés effacées pour faire de la place (-maxmemory-policy allkeys-lru).")
 	return m
 }
 

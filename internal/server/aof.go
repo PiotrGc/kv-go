@@ -24,7 +24,8 @@ import (
 //     que fait Redis (pas d'expiration pendant le chargement). Les clés expirées disparaissent juste
 //     après, par l'expiration paresseuse ou le ménage actif ;
 //   - pas de limite de mémoire : les données ont déjà été acceptées une fois. Si la limite a baissé
-//     depuis, les écritures seront refusées jusqu'à ce qu'on fasse de la place, comme chez Redis.
+//     depuis, les écritures seront refusées jusqu'à ce qu'on fasse de la place, comme chez Redis (ou les
+//     premières écritures feront cette place, avec db.EvictLRU).
 //
 // À appeler avant de brancher db.OnWrite (sinon le rejeu se réécrirait dans le journal) et avant
 // Serve (db.Now et db.MaxMemory sont modifiés le temps du rejeu).

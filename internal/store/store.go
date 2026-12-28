@@ -10,6 +10,7 @@ import (
 	"math"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/PiotrGc/kv-go/internal/metrics"
@@ -43,6 +44,9 @@ type Store struct {
 	Now func() time.Time
 	// MaxMemory : la limite en octets (voir memory.go). 0 = pas de limite. À régler avant toute utilisation.
 	MaxMemory int64
+	// EvictLRU : quand la mémoire est pleine, effacer les clés les moins récemment utilisées au lieu de
+	// refuser l'écriture (V1.7, voir evict.go). À régler avant toute utilisation, rejeu du journal compris.
+	EvictLRU bool
 	// OnWrite reçoit chaque écriture qui va changer quelque chose, sous une forme rejouable (V0.5) :
 	// SET, PEXPIREAT (échéance absolue), INCRBY, PERSIST, DEL. Il est appelé SOUS LE VERROU, donc dans
 	// l'ordre exact des écritures, et AVANT de modifier les données (V1.3) : s'il rend une erreur,
@@ -51,16 +55,19 @@ type Store struct {
 	// OnRewrite lance la réécriture du journal en arrière-plan (V1.5). nil = pas de journal. À régler
 	// avant toute utilisation.
 	OnRewrite func() error
-	// Expired et OOMRejections : les compteurs des clés expirées supprimées et des écritures refusées
-	// (V1.2). nil = aucune mesure. À régler avant toute utilisation.
+	// Expired, OOMRejections et Evicted : les compteurs des clés expirées supprimées, des écritures
+	// refusées (V1.2) et des clés effacées pour faire de la place (V1.7). nil = aucune mesure. À régler
+	// avant toute utilisation.
 	Expired       *metrics.Counter
 	OOMRejections *metrics.Counter
+	Evicted       *metrics.Counter
 
 	// sync.RWMutex : plusieurs lecteurs à la fois (RLock), ou un seul écrivain (Lock).
 	mu      sync.RWMutex
 	data    map[string][]byte
-	expires map[string]int64 // échéance en millisecondes depuis 1970 (UnixMilli), seulement pour les clés qui en ont une
-	used    int64            // octets comptés (entrySize de chaque clé), tenu à jour à chaque écriture
+	expires map[string]int64         // échéance en millisecondes depuis 1970 (UnixMilli), seulement pour les clés qui en ont une
+	used    int64                    // octets comptés (entrySize de chaque clé), tenu à jour à chaque écriture
+	lastUse map[string]*atomic.Int64 // dernière utilisation de chaque clé (UnixMilli), vide sans EvictLRU
 }
 
 // SetOptions : les options de SET. ExpireAt = 0 : pas d'échéance (et une échéance existante est
@@ -72,7 +79,7 @@ type SetOptions struct {
 
 // New crée un store vide, sur la vraie horloge.
 func New() *Store {
-	return &Store{Now: time.Now, data: map[string][]byte{}, expires: map[string]int64{}}
+	return &Store{Now: time.Now, data: map[string][]byte{}, expires: map[string]int64{}, lastUse: map[string]*atomic.Int64{}}
 }
 
 // nowMs : l'heure actuelle en millisecondes, l'unité de Redis.
@@ -120,6 +127,7 @@ func (s *Store) remove(keys ...string) error {
 		s.used -= s.sizeOf(k)
 		delete(s.data, k)
 		delete(s.expires, k)
+		delete(s.lastUse, k)
 	}
 	return nil
 }
@@ -134,19 +142,20 @@ func (s *Store) log(cmds ...[][]byte) error {
 }
 
 // put écrit cmds dans le journal, puis stocke value sous key en tenant le compteur à jour. Rend ErrOOM
-// si ça dépasse la limite, ou l'erreur du journal : dans les deux cas, rien n'est modifié.
+// si ça dépasse la limite, ou l'erreur du journal : dans les deux cas, key n'est pas modifiée (avec
+// EvictLRU, d'autres clés ont pu être effacées avant, chacune avec son DEL dans le journal).
 // Demande le verrou d'écriture. C'est le seul endroit qui écrit dans s.data.
 func (s *Store) put(key string, value []byte, cmds ...[][]byte) error {
 	oldSize, newSize := s.sizeOf(key), entrySize(key, value)
-	if !s.fits(oldSize, newSize) {
-		s.OOMRejections.Inc()
-		return ErrOOM
+	if err := s.makeRoom(key, oldSize, newSize); err != nil {
+		return err
 	}
 	if err := s.log(cmds...); err != nil {
 		return err
 	}
 	s.used += newSize - oldSize
 	s.data[key] = value
+	s.touch(key)
 	return nil
 }
 
@@ -157,6 +166,7 @@ func (s *Store) Get(key string) ([]byte, bool) {
 	if !s.alive(key, s.nowMs()) {
 		return nil, false
 	}
+	s.markUsed(key)
 	return s.data[key], true
 }
 
