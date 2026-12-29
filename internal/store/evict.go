@@ -12,11 +12,23 @@
 // Doc : https://redis.io/docs/latest/develop/reference/eviction/
 package store
 
-import "sync/atomic"
+import (
+	"maps"
+	"slices"
+	"sync/atomic"
+)
 
 // evictSample : le nombre de clés comparées pour en effacer une. Redis en prend 5 par défaut, et sa
 // documentation dit que 10 est très proche d'un vrai LRU, pour un peu plus de calcul.
 const evictSample = 10
+
+// Un lot de clés effacées fait un seul DEL dans le journal, donc un seul fsync avec « always » : une grosse
+// écriture peut en effacer des dizaines de milliers, verrou tenu. Ces limites gardent ce DEL sous celles du
+// parser (1024 arguments, 16 Mio), sinon le journal serait illisible au redémarrage.
+const (
+	evictBatch = 1000
+	evictBytes = 4 << 20 // le lot s'arrête après la clé qui dépasse : 4 + 8 Mio au pire
+)
 
 // makeRoom vérifie que remplacer une entrée de oldSize octets par une de newSize tient sous la limite. Avec
 // EvictLRU, il efface d'autres clés que key jusqu'à ce que ça tienne. Rend ErrOOM si c'est impossible, ou
@@ -29,12 +41,21 @@ func (s *Store) makeRoom(key string, oldSize, newSize int64) error {
 			s.OOMRejections.Inc()
 			return ErrOOM
 		}
-		// Le DEL va dans le journal comme pour toute suppression : sans lui, la clé reviendrait au
-		// redémarrage.
-		if err := s.remove(s.leastUsed(key)); err != nil {
+		// Une clé choisie quitte lastUse tout de suite, pour ne pas être choisie deux fois.
+		victims := map[string]*atomic.Int64{}
+		for freed := int64(0); len(victims) < evictBatch && freed < evictBytes && !s.fits(oldSize+freed, newSize); {
+			k := s.leastUsed(key)
+			victims[k] = s.lastUse[k]
+			delete(s.lastUse, k)
+			freed += s.sizeOf(k)
+		}
+		// Le DEL va dans le journal comme pour toute suppression : sans lui, les clés reviendraient au
+		// redémarrage. S'il rate, elles restent, avec leur heure.
+		if err := s.remove(slices.Collect(maps.Keys(victims))...); err != nil {
+			maps.Copy(s.lastUse, victims)
 			return err
 		}
-		s.Evicted.Inc()
+		s.Evicted.Add(uint64(len(victims)))
 	}
 	return nil
 }

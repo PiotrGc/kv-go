@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"log"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -22,9 +23,31 @@ import (
 
 const misconf = "-MISCONF Errors writing to the AOF file: file too large\r\n"
 
+// isoler relance le test en cours dans un processus à lui, et rend true quand c'est fait. La limite de
+// remplirDisque vaut pour tout le processus : go test écrit aussi son propre journal, et il échouait au
+// hasard quand il tombait pendant la « panne ».
+func isoler(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv("KVGO_ISOLE") != "" {
+		return false // on est déjà dans le processus à part : faire le test
+	}
+	// Le programme lancé est ce test lui-même, jamais une entrée extérieure.
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
+	c := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
+	c.Env = append(os.Environ(), "KVGO_ISOLE=1")
+	out, err := c.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()) {
+		t.Errorf("%v\n%s", err, out)
+	}
+	return true
+}
+
 // remplirDisque laisse encore reste octets au fichier path. La fonction rendue « libère » le disque.
 func remplirDisque(t *testing.T, path string, reste int64) (liberer func()) {
 	t.Helper()
+	if os.Getenv("KVGO_ISOLE") == "" {
+		t.Fatal("remplirDisque sans isoler")
+	}
 	// Le noyau envoie aussi SIGXFSZ, qui arrêterait le programme. Ignoré, il reste l'erreur de write.
 	signal.Ignore(syscall.SIGXFSZ)
 	var avant syscall.Rlimit
@@ -79,6 +102,9 @@ func ecouterLog(t *testing.T) *sortie {
 // rien ne change en mémoire, les lectures continuent. Disque libéré : tout repart, et le redémarrage
 // retrouve exactement ce qui a reçu « OK ».
 func TestPanneDuJournal(t *testing.T) {
+	if isoler(t) {
+		return
+	}
 	journal := ecouterLog(t)
 	path := filepath.Join(t.TempDir(), "appendonly.aof")
 	addr, fermer := session(t, store.New(), path, aof.Always)
@@ -121,6 +147,9 @@ func TestPanneDuJournal(t *testing.T) {
 // panne tombe entre les deux, il ne doit rien rester du SET : au redémarrage, une écriture refusée
 // reviendrait, et sans échéance.
 func TestPanneEntreSetEtEcheance(t *testing.T) {
+	if isoler(t) {
+		return
+	}
 	ecouterLog(t)
 	path := filepath.Join(t.TempDir(), "appendonly.aof")
 	addr, fermer := session(t, store.New(), path, aof.Always)
@@ -139,6 +168,9 @@ func TestPanneEntreSetEtEcheance(t *testing.T) {
 // TestMetriquesDuJournal : la page passe à 1 quand le journal ne s'écrit plus, revient à 0 quand il
 // remarche, et donne la taille exacte du fichier.
 func TestMetriquesDuJournal(t *testing.T) {
+	if isoler(t) {
+		return
+	}
 	ecouterLog(t)
 	path := filepath.Join(t.TempDir(), "appendonly.aof")
 	journal, err := aof.Open(path, aof.Always)

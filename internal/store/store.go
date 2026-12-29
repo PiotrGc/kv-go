@@ -146,7 +146,7 @@ func (s *Store) log(cmds ...[][]byte) error {
 // EvictLRU, d'autres clés ont pu être effacées avant, chacune avec son DEL dans le journal).
 // Demande le verrou d'écriture. C'est le seul endroit qui écrit dans s.data.
 func (s *Store) put(key string, value []byte, cmds ...[][]byte) error {
-	oldSize, newSize := s.sizeOf(key), entrySize(key, value)
+	oldSize, newSize := s.sizeOf(key), s.entrySize(key, value)
 	if err := s.makeRoom(key, oldSize, newSize); err != nil {
 		return err
 	}

@@ -15,16 +15,16 @@ func TestCompteurMemoire(t *testing.T) {
 		t.Fatalf("store vide : Used = %d", s.Used())
 	}
 	s.Set("a", []byte("12345"))
-	un := entrySize("a", []byte("12345"))
+	un := s.entrySize("a", []byte("12345"))
 	if s.Used() != un {
 		t.Fatalf("après SET : Used = %d, attendu %d", s.Used(), un)
 	}
 	s.Set("a", []byte("1")) // un remplacement retire l'ancienne taille avant d'ajouter la nouvelle
-	if want := entrySize("a", []byte("1")); s.Used() != want {
+	if want := s.entrySize("a", []byte("1")); s.Used() != want {
 		t.Fatalf("après remplacement : Used = %d, attendu %d", s.Used(), want)
 	}
 	s.IncrBy("a", 99) // « 1 » devient « 100 »
-	if want := entrySize("a", []byte("100")); s.Used() != want {
+	if want := s.entrySize("a", []byte("100")); s.Used() != want {
 		t.Fatalf("après INCRBY : Used = %d, attendu %d", s.Used(), want)
 	}
 	s.SetOpt("b", []byte("x"), SetOptions{ExpireAt: dans(h, time.Second)})
@@ -69,7 +69,7 @@ func TestLimiteMemoire(t *testing.T) {
 // TestLimiteMemoireIncr : INCR qui crée une clé, ou qui allonge sa valeur, est aussi une écriture.
 func TestLimiteMemoireIncr(t *testing.T) {
 	s := New()
-	s.MaxMemory = entrySize("n", []byte("9")) // juste la place pour « n = 9 »
+	s.MaxMemory = s.entrySize("n", []byte("9")) // juste la place pour « n = 9 »
 	if _, err := s.IncrBy("n", 9); err != nil {
 		t.Fatalf("INCRBY qui tient tout juste : %v", err)
 	}

@@ -71,7 +71,8 @@ func TestInconnuLimite(t *testing.T) {
 	addr := lancer(t, &Server{Password: "motdepasse-de-test"})
 	for _, c := range []struct{ req, attendu string }{
 		{"*11\r\n", "-ERR Protocol error: unauthenticated multibulk length\r\n"},
-		{"*2\r\n$4\r\nAUTH\r\n$16385\r\n", "-ERR Protocol error: unauthenticated bulk length\r\n"},
+		{"*2\r\n$4\r\nAUTH\r\n$2049\r\n", "-ERR Protocol error: unauthenticated bulk length\r\n"},
+		{"*" + strings.Repeat("0", 200), "-ERR Protocol error: line too long\r\n"},
 	} {
 		conn := connecter(t, addr)
 		echanger(t, conn, c.req, c.attendu)

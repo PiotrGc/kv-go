@@ -2,11 +2,14 @@
 package main
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestReadPassword(t *testing.T) {
@@ -39,5 +42,33 @@ func TestReadPassword(t *testing.T) {
 		if _, err := readPassword(f); err == nil {
 			t.Error("fichier modifiable par d'autres accepté")
 		}
+	}
+}
+
+// TestMotDePasseJamaisIgnore : une option mal écrite ne doit jamais faire démarrer kv-go sans la protection
+// demandée. Le vrai main tourne dans un autre processus (ce même binaire de test, avec KVGO_MAIN), car
+// log.Fatal arrêterait le test.
+func TestMotDePasseJamaisIgnore(t *testing.T) {
+	if os.Getenv("KVGO_MAIN") != "" {
+		os.Args = append(os.Args[:1], strings.Split(os.Getenv("KVGO_MAIN"), " ")...)
+		main()
+		return
+	}
+	for _, options := range []string{
+		"-password-file=",                         // une variable vide dans un fichier Compose
+		"-appendonly false -password-file absent", // Go arrête de lire les options à « false »
+		"-password-file absent",
+	} {
+		ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
+		// Le programme lancé est ce test lui-même, jamais une entrée extérieure.
+		// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMotDePasseJamaisIgnore$")
+		cmd.Dir = t.TempDir() // le journal éventuel va là
+		cmd.Env = append(os.Environ(), "KVGO_MAIN=-port 16479 "+options)
+		out, err := cmd.CombinedOutput()
+		if err == nil || strings.Contains(string(out), "écoute sur") {
+			t.Errorf("%s : kv-go a démarré sans mot de passe (%v)\n%s", options, err, out)
+		}
+		stop()
 	}
 }

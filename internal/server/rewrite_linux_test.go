@@ -151,6 +151,9 @@ func boolLigne(b bool) int { return int(boolInt(b)) }
 // TestReecritureSansPlace : le nouveau fichier ne tient pas sur le disque. L'ancien journal reste, le
 // fichier temporaire est supprimé, l'échec est affiché, et une réécriture plus tard réussit.
 func TestReecritureSansPlace(t *testing.T) {
+	if isoler(t) {
+		return
+	}
 	logs := ecouterLog(t)
 	path := filepath.Join(t.TempDir(), "appendonly.aof")
 	db := store.New()
@@ -229,4 +232,40 @@ func TestCompatibiliteV14(t *testing.T) {
 		}
 	})
 	comparer(t, attendu, contenu(redemarrer(t, path, h)))
+}
+
+// TestEvictionEtReecriture : un cache plein efface des clés pendant que 10 clients écrivent et que le
+// journal se réécrit en boucle. Après redémarrage, aucune clé effacée ne revient.
+func TestEvictionEtReecriture(t *testing.T) {
+	logs := ecouterLog(t)
+	path := filepath.Join(t.TempDir(), "appendonly.aof")
+	db := store.New()
+	db.EvictLRU, db.MaxMemory = true, 40_000
+	addr, fermer := session(t, db, path, aof.EverySec)
+	var wg sync.WaitGroup
+	for i := range 10 {
+		c := connecter(t, addr)
+		wg.Go(func() {
+			for j := range 400 {
+				k := fmt.Sprintf("k%d-%d", i, j)
+				echanger(t, c, cmd("SET", k, strings.Repeat("v", j*i%3000), "PX", "99999999"), "+OK\r\n")
+			}
+		})
+	}
+	fini := make(chan struct{})
+	go func() { wg.Wait(); close(fini) }()
+	for encours := true; encours; time.Sleep(time.Millisecond) {
+		select {
+		case <-fini:
+			encours = false
+		default:
+			db.OnRewrite()
+		}
+	}
+	if logs.compter("journal réécrit") < 3 || db.Used() > db.MaxMemory {
+		t.Fatalf("%d réécritures, Used = %d", logs.compter("journal réécrit"), db.Used())
+	}
+	avant := contenu(db)
+	fermer()
+	comparer(t, avant, contenu(redemarrer(t, path, &fausseHeure{t: time.Now()})))
 }

@@ -22,9 +22,17 @@ var ErrOOM = errors.New("command not allowed when used memory > 'maxmemory'.")
 // échéances à part si cette précision ne suffit plus. Vérifié par TestMemoireCompteeProcheDuReel.
 const entryOverhead = 128
 
+// lruOverhead : ce que coûte en plus l'heure de dernière utilisation d'une clé, avec EvictLRU (evict.go).
+// Mesuré : 36 à 65 octets. Un cache est toujours plein : sans la compter, il dépasserait la mémoire prévue.
+const lruOverhead = 64
+
 // entrySize : la taille comptée pour une clé et sa valeur.
-func entrySize(key string, value []byte) int64 {
-	return int64(len(key)+len(value)) + entryOverhead
+func (s *Store) entrySize(key string, value []byte) int64 {
+	n := int64(len(key)+len(value)) + entryOverhead
+	if s.EvictLRU {
+		n += lruOverhead
+	}
+	return n
 }
 
 // fits dit si remplacer une entrée de oldSize octets (0 si la clé n'existait pas) par une entrée de
@@ -43,7 +51,7 @@ func (s *Store) sizeOf(key string) int64 {
 	if !ok {
 		return 0
 	}
-	return entrySize(key, v)
+	return s.entrySize(key, v)
 }
 
 // Used rend le nombre d'octets comptés (used_memory dans INFO).

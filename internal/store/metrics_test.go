@@ -73,7 +73,7 @@ func TestCompteurOOM(t *testing.T) {
 	}
 	// Remplir presque toute la limite, puis un INCR qui crée une clé : refusé et compté aussi.
 	s.Del("petite")
-	if _, err := s.SetOpt("x", []byte(strings.Repeat("a", int(1024-entrySize("x", nil)-1))), SetOptions{}); err != nil {
+	if _, err := s.SetOpt("x", []byte(strings.Repeat("a", int(1024-s.entrySize("x", nil)-1))), SetOptions{}); err != nil {
 		t.Fatalf("remplissage : %v", err)
 	}
 	if _, err := s.IncrBy("compteur", 1); !errors.Is(err, ErrOOM) {

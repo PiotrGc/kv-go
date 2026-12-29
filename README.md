@@ -62,7 +62,7 @@ L'image part de `scratch` : elle ne contient que le binaire et le dossier du jou
 
 ```sh
 docker run -d -p 127.0.0.1:6380:6380 --read-only --cap-drop ALL --security-opt no-new-privileges \
-  -v kv-go-data:/data ghcr.io/piotrgc/kv-go:v1.6
+  -v kv-go-data:/data ghcr.io/piotrgc/kv-go:v1.8
 ```
 
 Le journal vit dans le volume `kv-go-data` : il survit à la suppression du conteneur. **Publier le port sur `127.0.0.1` seulement** : par défaut, kv-go n'a pas de mot de passe, et rien n'est chiffré. Pour en mettre un, monter un fichier et ajouter `-password-file` : le compte 65534 doit pouvoir le lire. `scripts/test-image.sh` vérifie tout ça sur une image construite, y compris l'arrêt propre et le rejeu dans un conteneur neuf.
@@ -100,7 +100,7 @@ Avec `-metrics-addr`, un second port sert `/metrics` au format texte de Promethe
 Aucune donnée du client n'entre dans une étiquette : ni clé, ni valeur, ni IP. Une commande inconnue compte dans `command="unknown"`, sans son nom : sinon, un client pourrait créer autant de séries qu'il le veut et faire tomber Prometheus. Les commandes rejouées depuis le journal au démarrage ne sont pas comptées : ce ne sont pas des commandes de clients.
 
 ```sh
-docker run … ghcr.io/piotrgc/kv-go:v1.6 -bind 0.0.0.0 -appendfilename /data/appendonly.aof -metrics-addr :9121
+docker run … ghcr.io/piotrgc/kv-go:v1.8 -bind 0.0.0.0 -appendfilename /data/appendonly.aof -metrics-addr :9121
 ```
 
 ## Architecture
@@ -155,8 +155,8 @@ docker run … ghcr.io/piotrgc/kv-go:v1.6 -bind 0.0.0.0 -appendfilename /data/ap
 - **Pipelining.** Tant que d'autres commandes attendent dans le tampon de lecture, les réponses s'accumulent, puis elles partent ensemble. Le débit passe ainsi de ~49 000 à ~707 000 PING/s avec 16 commandes par envoi.
 - **Les valeurs ne sont jamais modifiées sur place**, seulement remplacées. Un GET peut donc envoyer sa valeur après avoir rendu le verrou.
 - **Expiration à la Redis** : paresseuse (exacte, mais ne voit que ce qu'on touche) et active, par échantillons de 20 clés. On recommence aussitôt si plus d'un quart avaient expiré.
-- **Limite de mémoire de type `noeviction`** par défaut. Une écriture qui ferait dépasser `maxmemory` est refusée. Les lectures et les suppressions continuent. Le compte est une estimation : la taille de la clé et de la valeur, plus 128 octets par clé. Un test la compare à la mémoire vraiment gardée.
-- **Éviction LRU approchée** (`allkeys-lru`), comme Redis : chaque clé garde son heure de dernière utilisation, et on efface la plus ancienne parmi 10 prises au hasard. Un LRU exact modifierait une liste à chaque GET, donc sous le verrou exclusif, et les lectures ne passeraient plus en parallèle. Chaque clé effacée laisse un `DEL` dans le journal. Une valeur plus grande que toute la limite est refusée sans rien effacer.
+- **Limite de mémoire de type `noeviction`** par défaut. Une écriture qui ferait dépasser `maxmemory` est refusée. Les lectures et les suppressions continuent. Le compte est une estimation : la taille de la clé et de la valeur, plus 128 octets par clé (192 avec l'éviction). Un test la compare à la mémoire vraiment gardée.
+- **Éviction LRU approchée** (`allkeys-lru`), comme Redis : chaque clé garde son heure de dernière utilisation, et on efface la plus ancienne parmi 10 prises au hasard. Un LRU exact modifierait une liste à chaque GET, donc sous le verrou exclusif, et les lectures ne passeraient plus en parallèle. Chaque clé effacée laisse un `DEL` dans le journal, par lots de 1000 au plus : une grosse écriture peut en effacer des dizaines de milliers, et un `fsync` par clé bloquerait tout le monde. Une valeur plus grande que toute la limite est refusée sans rien effacer.
 - **Journal AOF écrit sous le verrou du store**, donc dans l'ordre exact des écritures. Il contient l'*effet* de chaque commande sous une forme rejouable à tout moment : les échéances en heure absolue (`PEXPIREAT`), et les expirations sous la forme d'un `DEL`. Le rejeu se fait « temps arrêté », comme Redis pendant le chargement.
 - **Le journal d'abord, la mémoire ensuite.** Si le journal ne s'écrit plus (disque plein), la commande est refusée avec `-MISCONF Errors writing to the AOF file: …` et rien ne change en mémoire ; les lectures continuent. Un `OK` veut donc dire « c'est dans le journal ».
   - Le morceau de commande laissé par l'écriture ratée est retiré aussitôt : sinon, la commande suivante s'écrirait derrière et le journal deviendrait illisible.
@@ -200,12 +200,12 @@ Ce que ça montre :
 
 ## Sécurité et limites
 
-- **Écoute sur `127.0.0.1` par défaut, sans mot de passe.** Avec `-password-file`, chaque connexion doit donner le mot de passe avant toute autre commande (`AUTH`, réponses `NOAUTH` et `WRONGPASS` de Redis). Il est comparé en temps constant et n'apparaît ni dans les logs, ni dans le journal, ni dans `/metrics`.
+- **Écoute sur `127.0.0.1` par défaut, sans mot de passe.** Avec `-password-file`, chaque connexion doit donner le mot de passe avant toute autre commande (`AUTH`, réponses `NOAUTH` et `WRONGPASS` de Redis). Il est comparé en temps constant et n'apparaît ni dans les logs, ni dans le journal, ni dans `/metrics`. Un fichier absent, vide ou mal protégé, une option vide ou un mot en trop sur la ligne de commande : kv-go refuse de démarrer.
 - **Même avec un mot de passe, ne pas l'ouvrir au réseau** : rien n'est chiffré, il passerait en clair. Rien ne ralentit non plus les essais, d'où les 12 caractères au moins. `-bind 0.0.0.0` est fait pour l'intérieur d'un conteneur, dont le port n'est publié que sur `127.0.0.1`.
 - **La page `/metrics` n'a pas de mot de passe non plus** : son port n'est jamais publié, seul Prometheus le lit, sur un réseau Docker interne.
-- **La mémoire des commandes en cours de lecture n'est pas comptée** dans `maxmemory` : au pire 1000 clients × 16 Mio. Un client qui n'a pas donné le mot de passe est limité à 10 arguments de 16 Kio, comme chez Redis. C'est à régler avant toute ouverture au réseau.
+- **La mémoire des commandes en cours de lecture n'est pas comptée** dans `maxmemory` : au pire 1000 clients × 16 Mio. Un client qui n'a pas donné le mot de passe est limité à 10 arguments de 2 Kio (Redis permet 16 Kio : 1000 inconnus occupaient alors 240 Mio). C'est à régler avant toute ouverture au réseau.
 - **La mémoire du processus dépasse `maxmemory`** : le ramasse-miettes de Go garde de la marge. Avec `-maxmemory 128mb` et `GOMEMLIMIT=320MiB`, le pic mesuré est de 321 Mio, réécriture du journal comprise. Prévoir trois fois `maxmemory` pour le conteneur, et `GOMEMLIMIT` un peu en dessous.
-- **Avec `allkeys-lru`, les heures d'utilisation ne sont pas dans le journal** : après un redémarrage, toutes les clés rejouées ont le même âge, et les premières effacées sont prises au hasard. Elles ne sont pas comptées non plus dans `maxmemory` (quelques dizaines d'octets par clé).
+- **Avec `allkeys-lru`, les heures d'utilisation ne sont pas dans le journal** : après un redémarrage, toutes les clés rejouées ont le même âge, et les premières effacées sont prises au hasard.
 - **Pendant une réécriture du journal**, la mémoire peut monter : les tables sont copiées, et les anciennes valeurs restent jusqu'à la fin. Ce n'est pas compté dans `maxmemory`. Il faut aussi la place pour les deux journaux sur le disque.
 - **La réécriture n'est testée que sous Linux** : Windows peut refuser de remplacer un fichier ouvert (l'ancien journal reste alors en service).
 - **Pas de** listes, hashes, ensembles, pub/sub, transactions, Lua, réplication ni RESP3.
@@ -225,7 +225,7 @@ Plus de 215 tests, qui couvrent :
 - une vraie panne d'écriture du journal, provoquée par une limite de taille de fichier du noyau (Linux) ;
 - trois cibles de fuzzing.
 
-Chaque règle importante a été vérifiée **par mutation** (on casse le code exprès, et un test doit échouer) : 171 mutations, toutes détectées. Chaque version a aussi été testée à la main avec le vrai `redis-cli`.
+Chaque règle importante a été vérifiée **par mutation** (on casse le code exprès, et un test doit échouer) : plus de 180 mutations, toutes détectées. Chaque version a aussi été testée à la main avec le vrai `redis-cli`.
 
 ## Historique
 - **V0.0** : le parser RESP2, avec limites, refus stricts et fuzzing

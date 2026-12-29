@@ -16,7 +16,7 @@ import (
 func cache(n int) (*Store, *horloge) {
 	s, h := nouveau()
 	s.EvictLRU = true
-	s.MaxMemory = int64(n) * entrySize("c0", []byte("v"))
+	s.MaxMemory = int64(n) * s.entrySize("c0", []byte("v"))
 	s.Evicted = metrics.NewRegistry().Counter("evincees_total", "test")
 	return s, h
 }
@@ -122,7 +122,7 @@ func TestEvictionApproche(t *testing.T) {
 	for range essais {
 		s, h := nouveau()
 		s.EvictLRU = true
-		s.MaxMemory = 200 * entrySize("vieille:000", []byte("v"))
+		s.MaxMemory = 200 * s.entrySize("vieille:000", []byte("v"))
 		for i := range 100 {
 			s.Set(fmt.Sprintf("relue:%03d", i), []byte("v"))
 			s.Set(fmt.Sprintf("vieille:%03d", i), []byte("v"))
@@ -152,7 +152,7 @@ func TestEvictionApproche(t *testing.T) {
 func TestEvictionConcurrente(t *testing.T) {
 	s := New()
 	s.EvictLRU = true
-	s.MaxMemory = 50 * entrySize("c00", []byte("v"))
+	s.MaxMemory = 50 * s.entrySize("c00", []byte("v"))
 	var wg sync.WaitGroup
 	for g := range 8 {
 		wg.Go(func() {
@@ -168,7 +168,80 @@ func TestEvictionConcurrente(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if s.Used() > s.MaxMemory || s.Used() != int64(s.Len())*entrySize("c00", []byte("v")) {
+	if s.Used() > s.MaxMemory || s.Used() != int64(s.Len())*s.entrySize("c00", []byte("v")) {
 		t.Errorf("Used = %d pour %d clés, limite %d", s.Used(), s.Len(), s.MaxMemory)
+	}
+}
+
+// TestEvictionEnLot : une grosse écriture qui efface des milliers de clés les écrit dans le journal par
+// lots. Avec une écriture (et un fsync, avec « always ») par clé, un seul SET bloquait tous les clients
+// pendant plus d'une minute. Chaque DEL doit rester relisible : 1024 arguments et 16 Mio au plus.
+func TestEvictionEnLot(t *testing.T) {
+	for _, c := range []struct{ cles, taille, lots int }{
+		{5000, 5, 5},    // limité par le nombre de clés
+		{8, 7 << 20, 8}, // limité par leur taille : des noms de 7 Mio
+	} {
+		s, _ := cache(0)
+		s.MaxMemory = 0 // remplir sans limite, comme le rejeu du journal
+		for i := range c.cles {
+			s.Set(fmt.Sprintf("%d-%s", i, strings.Repeat("n", c.taille)), nil)
+		}
+		s.MaxMemory = 1000 // la limite a baissé : tout doit partir pour faire de la place
+		ecritures := 0
+		s.OnWrite = func(cmds ...[][]byte) error {
+			ecritures++
+			for _, args := range cmds {
+				octets := 0
+				for _, a := range args {
+					octets += len(a)
+				}
+				if len(args) > 1024 || octets > 16<<20 {
+					t.Errorf("%s de %d arguments et %d octets : illisible au redémarrage", args[0], len(args), octets)
+				}
+			}
+			return nil
+		}
+		if err := s.Set("neuve", []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+		if ecritures > c.lots+1 || ecritures < 2 {
+			t.Errorf("%d clés de %d octets effacées en %d écritures, attendu %d lots au plus et le SET", c.cles, c.taille, ecritures, c.lots)
+		}
+		if n := int(s.Evicted.Value()); s.Used() > s.MaxMemory || n+s.Len() != c.cles+1 || len(s.lastUse) != s.Len() {
+			t.Errorf("%d clés effacées, %d restent avec %d heures, Used = %d", n, s.Len(), len(s.lastUse), s.Used())
+		}
+	}
+}
+
+// TestHeuresSuivies : une clé supprimée ou expirée perd aussi son heure, sinon la map grandirait sans fin.
+func TestHeuresSuivies(t *testing.T) {
+	s, h := cache(5)
+	s.Set("a", nil)
+	s.SetOpt("b", nil, SetOptions{ExpireAt: dans(h, time.Second)})
+	s.SetOpt("c", nil, SetOptions{ExpireAt: dans(h, time.Second)})
+	s.Del("a")
+	h.avancer(2 * time.Second)
+	s.expireCycle()
+	if s.Len() != 0 || len(s.lastUse) != 0 {
+		t.Fatalf("%d clés, %d heures gardées, attendu 0 et 0", s.Len(), len(s.lastUse))
+	}
+}
+
+// TestEvictionRateeGardeLesHeures : si le journal refuse le DEL, les clés choisies restent, avec leur heure :
+// sans elle, elles ne pourraient plus jamais être effacées.
+func TestEvictionRateeGardeLesHeures(t *testing.T) {
+	s, h := cache(3)
+	for i := range 3 {
+		s.Set(fmt.Sprintf("c%d", i), []byte("v"))
+		h.avancer(time.Second)
+	}
+	panne := errors.New("disque plein")
+	s.OnWrite = func(...[][]byte) error { return panne }
+	if err := s.Set("c4", []byte("v")); !errors.Is(err, panne) || s.Len() != 3 || s.Evicted.Value() != 0 {
+		t.Fatalf("journal en panne : %v, %d clés, %d effacées ; attendu l'erreur, 3 et 0", err, s.Len(), s.Evicted.Value())
+	}
+	s.OnWrite = nil
+	if err := s.Set("c4", []byte("v")); err != nil || s.Exists("c0") != 0 || s.Len() != 3 {
+		t.Fatalf("après la panne : %v, il reste %v, attendu que c0 (la plus ancienne) soit partie", err, s.Keys("*"))
 	}
 }

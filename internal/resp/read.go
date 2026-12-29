@@ -25,11 +25,22 @@ const (
 	MaxBulk    = 8 << 20  // 8 Mio par argument
 	MaxCommand = 16 << 20 // 16 Mio pour toute la commande (sinon 1024 × 8 Mio = 8 Gio)
 	MaxLine    = 64 << 10 // 64 Kio pour une ligne d'en-tête (« *2 » ou « $3 »)
-	// Les limites d'un client qui n'a pas encore donné le mot de passe (V1.8), celles de Redis : assez pour
-	// AUTH, trop peu pour remplir la mémoire sans y être invité.
-	unauthArgs = 10
-	unauthBulk = 16 << 10
-	firstRead  = 4 << 10 // la première réservation pour un argument (voir readBulk)
+	firstRead  = 4 << 10  // la première réservation pour un argument (voir readBulk)
+)
+
+// limits : ce qu'un client a le droit d'envoyer. refusal est le premier mot de l'erreur au-delà.
+type limits struct {
+	args, bulk int64 // arguments par commande, octets par argument
+	line       int   // octets pour une ligne d'en-tête
+	refusal    string
+}
+
+var (
+	known = limits{MaxArgs, MaxBulk, MaxLine, "invalid"}
+	// unknown : un client qui n'a pas encore donné le mot de passe (V1.8). Assez pour AUTH (un mot de passe
+	// fait 1 Kio au plus), et c'est tout. Redis permet 10 arguments de 16 Kio : 1000 inconnus occupaient
+	// alors 240 Mio, assez pour faire tuer le conteneur sans connaître le mot de passe.
+	unknown = limits{10, 2 << 10, 128, "unauthenticated"}
 )
 
 // ProtocolError : le client a envoyé quelque chose qui n'est pas du RESP valide.
@@ -55,19 +66,18 @@ func NewReader(r io.Reader) *bufio.Reader {
 // Rend io.EOF si le client a fermé proprement entre deux commandes, io.ErrUnexpectedEOF s'il a
 // fermé au milieu d'une commande, et une *ProtocolError si les octets sont invalides.
 func ReadCommand(br *bufio.Reader) ([][]byte, error) {
-	return readCommand(br, MaxArgs, MaxBulk, "invalid")
+	return readCommand(br, known)
 }
 
 // ReadUnauthenticated fait comme ReadCommand, avec les petites limites d'un client pas encore authentifié.
 func ReadUnauthenticated(br *bufio.Reader) ([][]byte, error) {
-	return readCommand(br, unauthArgs, unauthBulk, "unauthenticated")
+	return readCommand(br, unknown)
 }
 
-// readCommand lit une commande d'au plus maxArgs arguments de maxBulk octets. refusal est le premier mot de
-// l'erreur au-delà (Redis en a deux, « invalid » et « unauthenticated »).
-func readCommand(br *bufio.Reader, maxArgs, maxBulk int64, refusal string) ([][]byte, error) {
+// readCommand lit une commande sous les limites l.
+func readCommand(br *bufio.Reader, l limits) ([][]byte, error) {
 	for {
-		line, err := readLine(br)
+		line, err := readLine(br, l.line)
 		if err != nil {
 			return nil, err // io.EOF ici = fermeture propre, avant le premier octet
 		}
@@ -77,22 +87,22 @@ func readCommand(br *bufio.Reader, maxArgs, maxBulk int64, refusal string) ([][]
 			return nil, protoErr("inline commands are not supported")
 		}
 		n, ok := parseInt(line[1:])
-		if !ok || n > maxArgs {
-			return nil, protoErr(refusal + " multibulk length")
+		if !ok || n > l.args {
+			return nil, protoErr(l.refusal + " multibulk length")
 		}
 		if n <= 0 {
 			continue // tableau vide ou « nul » : Redis l'ignore et attend la commande suivante
 		}
-		return readArgs(br, int(n), maxBulk, refusal)
+		return readArgs(br, int(n), l)
 	}
 }
 
-// readArgs lit les n bulk strings qui suivent l'en-tête « *n » (maxBulk et refusal : voir readCommand).
-func readArgs(br *bufio.Reader, n int, maxBulk int64, refusal string) ([][]byte, error) {
+// readArgs lit les n bulk strings qui suivent l'en-tête « *n », sous les limites l.
+func readArgs(br *bufio.Reader, n int, l limits) ([][]byte, error) {
 	args := make([][]byte, 0, n) // n ≤ MaxArgs : la réservation reste petite
 	total := 0
 	for range n {
-		line, err := readLine(br)
+		line, err := readLine(br, l.line)
 		if err != nil {
 			return nil, unexpected(err)
 		}
@@ -100,8 +110,8 @@ func readArgs(br *bufio.Reader, n int, maxBulk int64, refusal string) ([][]byte,
 			return nil, protoErr("expected '$', got '" + line[:min(1, len(line))] + "'")
 		}
 		size, ok := parseInt(line[1:])
-		if !ok || size < 0 || size > maxBulk {
-			return nil, protoErr(refusal + " bulk length")
+		if !ok || size < 0 || size > l.bulk {
+			return nil, protoErr(l.refusal + " bulk length")
 		}
 		// La limite par commande se vérifie à l'annonce, avant de lire les données.
 		if total += int(size); total > MaxCommand {
@@ -150,8 +160,8 @@ func readBulk(br *bufio.Reader, size int) ([]byte, error) {
 
 // readLine lit une ligne terminée par \r\n et la rend sans le \r\n.
 // Un \n seul ou un \r seul est refusé : on est strict, comme pour le Serveur HTTP.
-// Au-delà de MaxLine octets sans fin de ligne, on s'arrête sans lire la suite.
-func readLine(br *bufio.Reader) (string, error) {
+// Au-delà de limit octets sans fin de ligne, on s'arrête sans lire la suite.
+func readLine(br *bufio.Reader, limit int) (string, error) {
 	var sb strings.Builder
 	for {
 		c, err := br.ReadByte()
@@ -174,7 +184,7 @@ func readLine(br *bufio.Reader) (string, error) {
 			}
 			return sb.String(), nil
 		}
-		if sb.Len() == MaxLine {
+		if sb.Len() == limit {
 			return "", protoErr("line too long")
 		}
 		sb.WriteByte(c)

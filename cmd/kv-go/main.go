@@ -40,6 +40,11 @@ func main() {
 	passwordFile := flag.String("password-file", "", "lire dans ce fichier (une ligne, 12 caractères au moins) le mot de passe que les clients donnent avec AUTH ; vide = aucun")
 	metricsAddr := flag.String("metrics-addr", "", "adresse de la page /metrics pour Prometheus (ex. :9121 dans un conteneur) ; vide = désactivée. Sans mot de passe : ce port ne doit jamais être publié")
 	flag.Parse()
+	// Go arrête de lire les options au premier mot isolé : avec « -appendonly false -password-file f », le mot
+	// de passe serait ignoré sans un mot. Le message ne cite pas l'argument : c'est peut-être un secret.
+	if flag.NArg() > 0 {
+		log.Fatal("argument en trop : les options écrites après lui seraient ignorées (une option oui/non s'écrit avec un signe égal, ex. -appendonly=false)")
+	}
 	limit, err := parseSize(*maxMemory)
 	if err != nil {
 		log.Fatalf("maxmemory invalide : %v", err)
@@ -62,12 +67,17 @@ func main() {
 		log.Fatal(err)
 	}
 
+	// Visit ne passe que sur les options écrites : « -password-file= » (une variable vide dans un script) est
+	// une erreur. Jamais de démarrage sans protection quand elle est demandée.
 	password := ""
-	if *passwordFile != "" {
-		if password, err = readPassword(*passwordFile); err != nil {
-			log.Fatalf("mot de passe : %v", err) // jamais de démarrage sans protection quand elle est demandée
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name != "password-file" {
+			return
 		}
-	}
+		if password, err = readPassword(*passwordFile); err != nil {
+			log.Fatalf("mot de passe : %v", err)
+		}
+	})
 
 	db := store.New()
 	db.MaxMemory = limit
