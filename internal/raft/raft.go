@@ -1,5 +1,5 @@
 // Package raft : élire un seul chef parmi plusieurs kv-go (V2.0), et copier son journal sur les autres
-// nœuds (V2.1).
+// nœuds (V2.1), en gardant sur le disque ce qu'il ne doit jamais oublier (V2.2, disk.go).
 // Utilisé par : ses tests seulement, pour l'instant. Rien n'est branché sur le serveur.
 //
 // Principe : le temps est découpé en mandats numérotés (term). Un nœud qui n'entend plus de chef ouvre
@@ -11,11 +11,13 @@
 // elle est validée (committed) : elle ne disparaîtra plus, et chaque nœud peut l'appliquer. Tout nœud
 // applique donc les mêmes commandes dans le même ordre.
 //
-// Ce paquet n'a ni réseau, ni disque, ni horloge, ni hasard. L'appelant lui donne le temps (Tick), les
-// messages reçus (Step) et les délais ; il récupère les messages à envoyer. Un test peut donc rejouer
-// exactement le même scénario.
+// Un nœud n'a ni réseau, ni horloge, ni hasard, et ne connaît du disque qu'une fonction save. L'appelant lui
+// donne le temps (Tick), les messages reçus (Step) et les délais ; il récupère les messages à envoyer. Un
+// test peut donc rejouer exactement le même scénario, pannes de disque comprises.
 // Doc : https://raft.github.io/raft.pdf (figure 2 : toutes les règles)
 package raft
+
+import "github.com/PiotrGc/kv-go/internal/resp"
 
 // Role : ce qu'un nœud fait en ce moment.
 type Role int
@@ -73,14 +75,21 @@ type Node struct {
 	id    int
 	peers []int // les autres nœuds, sans soi-même
 
-	// shortcut: term, votedFor et log vivent en mémoire. Dès la V2.2, ils devront être sur le disque avant
-	// l'envoi des messages : un nœud qui redémarre en ayant oublié son vote pourrait voter deux fois.
+	// term, votedFor et log sont sur le disque avant l'envoi de tout message qui en dépend (voir persist) :
+	// un nœud qui redémarre en ayant oublié son vote pourrait voter deux fois.
 	term     uint64 // le mandat le plus récent que ce nœud connaît : il ne recule jamais
 	votedFor int    // pour qui il a voté dans ce mandat
 
-	log     []Entry // log[0] est une fausse entrée vide : les vraies commencent à 1, comme dans l'article
-	commit  int     // toutes les entrées jusqu'ici sont validées
-	applied int     // toutes les entrées jusqu'ici ont été rendues par Committed
+	log []Entry // log[0] est une fausse entrée vide : les vraies commencent à 1, comme dans l'article
+	// Ce qui est déjà sur le disque, pour n'écrire que la différence.
+	save      func(cmds ...[][]byte) error // écrit et attend le disque : aof.Append avec la politique Always
+	savedTerm uint64
+	savedVote int
+	savedLog  int   // les entrées 1 à savedLog du journal
+	err       error // une écriture a raté : le nœud est arrêté, définitivement
+
+	commit  int // toutes les entrées jusqu'ici sont validées
+	applied int // toutes les entrées jusqu'ici ont été rendues par Committed
 
 	// Chef seulement, remis à zéro à chaque élection.
 	next  map[int]int // la prochaine entrée à envoyer à ce nœud (un pari, corrigé par ses réponses)
@@ -97,8 +106,10 @@ type Node struct {
 // New crée un suiveur qui n'a encore rien vu. id et peers commencent à 1 ; il faut au moins 2 autres
 // nœuds pour supporter une panne. nextTimeout doit rendre des délais différents d'un nœud à l'autre :
 // avec le même, tous seraient candidats en même temps et se partageraient les votes sans fin.
-func New(id int, peers []int, nextTimeout func() int) *Node {
-	return &Node{id: id, peers: peers, log: make([]Entry, 1), nextTimeout: nextTimeout, timeout: nextTimeout()}
+// save doit écrire toutes les commandes, dans l'ordre, et ne rendre nil que si elles sont sur le disque.
+// Pour un vrai fichier, et pour retrouver l'état d'avant un redémarrage : Open.
+func New(id int, peers []int, nextTimeout func() int, save func(cmds ...[][]byte) error) *Node {
+	return &Node{id: id, peers: peers, save: save, log: make([]Entry, 1), nextTimeout: nextTimeout, timeout: nextTimeout()}
 }
 
 // Role rend le rôle actuel du nœud.
@@ -107,18 +118,24 @@ func (n *Node) Role() Role { return n.role }
 // Term rend le mandat actuel du nœud.
 func (n *Node) Term() uint64 { return n.term }
 
+// Err rend l'erreur de disque qui a arrêté le nœud, ou nil. Un nœud arrêté ne répond plus à rien : ce qu'il a
+// en mémoire n'est peut-être pas sur le disque. Il faut le recréer à partir du fichier.
+func (n *Node) Err() error { return n.err }
+
 // last rend le numéro de la dernière entrée du journal, 0 s'il est vide.
 func (n *Node) last() int { return len(n.log) - 1 }
 
 // Propose ajoute une commande au journal et rend les messages qui la copient aux autres. ok est faux si ce
-// nœud n'est pas chef. ok ne veut PAS dire que la commande est validée : si ce chef est remplacé avant,
+// nœud n'est pas chef, ou si la commande dépasse resp.MaxBulk : elle serait écrite sur le disque, mais
+// refusée à la relecture, et le nœud ne redémarrerait plus. ok ne veut PAS dire que la commande est validée : si ce chef est remplacé avant,
 // elle peut disparaître. Elle n'est sûre que quand Committed la rend.
 func (n *Node) Propose(cmd string) (msgs []Message, ok bool) {
-	if n.role != Leader {
+	if n.role != Leader || n.err != nil || len(cmd) > resp.MaxBulk {
 		return nil, false
 	}
 	n.log = append(n.log, Entry{Term: n.term, Cmd: cmd})
-	return n.replicate(), true
+	msgs = n.persist(n.replicate())
+	return msgs, n.err == nil
 }
 
 // Committed rend les entrées validées depuis le dernier appel, dans l'ordre : à appliquer aux données.
@@ -131,6 +148,22 @@ func (n *Node) Committed() []Entry {
 // Tick fait avancer le temps d'une unité et rend les messages à envoyer : les battements d'un chef, ou
 // les demandes de vote d'un nœud qui n'entend plus de chef.
 func (n *Node) Tick() []Message {
+	if n.err != nil {
+		return nil
+	}
+	return n.persist(n.tick())
+}
+
+// Step traite un message reçu et rend les messages à envoyer en réponse.
+func (n *Node) Step(m Message) []Message {
+	if n.err != nil {
+		return nil
+	}
+	return n.persist(n.step(m))
+}
+
+// tick fait le travail de Tick, en mémoire seulement.
+func (n *Node) tick() []Message {
 	n.elapsed++
 	if n.role == Leader {
 		if n.elapsed < HeartbeatTicks {
@@ -157,8 +190,8 @@ func (n *Node) Tick() []Message {
 	return msgs
 }
 
-// Step traite un message reçu et rend les messages à envoyer en réponse.
-func (n *Node) Step(m Message) []Message {
+// step fait le travail de Step, en mémoire seulement.
+func (n *Node) step(m Message) []Message {
 	// La règle qui fait reculer tout le monde, même un chef : un mandat plus récent existe, on le suit.
 	if m.Term > n.term {
 		n.follow(m.Term)
@@ -246,6 +279,7 @@ func (n *Node) accept(m Message) (index int, ok bool) {
 		// Conflit, ou fin du journal : le chef a raison. Le « :at » du milieu force append à copier dans un
 		// nouveau tableau : l'ancien est peut-être encore dans des messages en route.
 		n.log = append(n.log[:at:at], m.Entries[i:]...)
+		n.savedLog = min(n.savedLog, at-1) // à partir d'ici, le disque a l'ancienne version
 		break
 	}
 	// Seul ce qui vient d'être comparé au chef peut être validé : la suite de notre journal est peut-être fausse.

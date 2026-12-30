@@ -5,6 +5,7 @@
 package raft
 
 import (
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -25,9 +26,10 @@ type cluster struct {
 	nodes   []*Node
 	now     int
 	net     []flight
-	calm    bool  // vrai : plus de pertes, de retards ni de coupures
-	stopped []int // jusqu'à quel tick le nœud est arrêté (il garde sa mémoire)
-	cut     []int // jusqu'à quel tick le nœud est isolé : il tourne, mais rien ne passe
+	calm    bool         // vrai : plus de pertes, de retards ni de coupures
+	stopped []int        // jusqu'à quel tick le nœud est arrêté (il garde sa mémoire, sauf si restart l'efface)
+	disks   [][][][]byte // les lignes écrites sur le disque de chaque nœud : tout ce qui survit à un redémarrage
+	cut     []int        // jusqu'à quel tick le nœud est isolé : il tourne, mais rien ne passe
 
 	// Ce que l'arbitre retient pour vérifier les règles de sûreté (voir check).
 	leaders   map[uint64]int // le chef vu dans chaque mandat
@@ -51,19 +53,50 @@ type commit struct {
 }
 
 func newCluster(t *testing.T, size int, seed uint64) *cluster {
-	c := &cluster{t: t, rng: rand.New(rand.NewPCG(seed, 0)), nodes: make([]*Node, size+1),
+	c := &cluster{t: t, rng: rand.New(rand.NewPCG(seed, 0)), nodes: make([]*Node, size+1), disks: make([][][][]byte, size+1),
 		stopped: make([]int, size+1), cut: make([]int, size+1), leaders: map[uint64]int{},
 		before: make([]snapshot, size+1), committed: make([]commit, 1), applied: make([]int, size+1)}
 	for id := 1; id <= size; id++ {
-		var peers []int
-		for p := 1; p <= size; p++ {
-			if p != id {
-				peers = append(peers, p)
-			}
-		}
-		c.nodes[id] = New(id, peers, func() int { return 10 + c.rng.IntN(10) })
+		c.start(id)
 	}
 	return c
+}
+
+// start crée le nœud id à partir de son disque seulement, comme après un redémarrage.
+// Hors calme, une écriture sur 50 est coupée par une panne : seul un début des lignes arrive sur le disque.
+func (c *cluster) start(id int) {
+	var peers []int
+	for p := 1; p < len(c.nodes); p++ {
+		if p != id {
+			peers = append(peers, p)
+		}
+	}
+	n := New(id, peers, func() int { return 10 + c.rng.IntN(10) }, func(cmds ...[][]byte) error {
+		if !c.calm && c.rng.IntN(50) == 0 {
+			c.disks[id] = append(c.disks[id], cmds[:c.rng.IntN(len(cmds)+1)]...)
+			return errors.New("panne pendant l'écriture")
+		}
+		c.disks[id] = append(c.disks[id], cmds...)
+		return nil
+	})
+	for _, l := range c.disks[id] {
+		if err := n.replay(l); err != nil {
+			c.fail("le nœud %d ne peut pas relire son disque : %v", id, err)
+		}
+	}
+	c.nodes[id] = n
+	c.applied[id] = 0 // les données étaient en mémoire : il les refait en appliquant tout depuis le début
+}
+
+// restart coupe le nœud id entre deux actions et le recrée : il doit retrouver son mandat, son vote et son
+// journal, et rien d'autre.
+func (c *cluster) restart(id int) {
+	old := c.nodes[id]
+	c.start(id)
+	if n := c.nodes[id]; n.term != old.term || n.votedFor != old.votedFor || !slices.Equal(n.log, old.log) {
+		c.fail("le nœud %d a oublié quelque chose en redémarrant", id)
+	}
+	c.check(id)
 }
 
 // send met des messages en route. Hors calme : 20 % perdus, 20 % en double, chacun avec son retard,
@@ -89,6 +122,10 @@ func (c *cluster) send(msgs []Message) {
 // check vérifie, après CHAQUE action du nœud id, les cinq règles de sûreté de Raft (figure 3 de l'article).
 // Elles ne parlent que de l'état des nœuds : si id n'a pas changé, il n'y a rien à revérifier.
 func (c *cluster) check(id int) {
+	if c.nodes[id].Err() != nil { // une panne pendant l'écriture : il repart de son disque, plus tard
+		c.start(id)
+		c.stopped[id] = c.now + c.rng.IntN(40)
+	}
 	n, old := c.nodes[id], c.before[id]
 	fresh := n.Committed()
 	if len(fresh) == 0 && n.term == old.term && n.role == old.role && slices.Equal(n.log, old.log) {
@@ -199,6 +236,9 @@ func (c *cluster) tick() {
 			id = l
 		}
 		down[id] = c.now + c.rng.IntN(80)
+		if c.rng.IntN(2) == 0 {
+			c.restart(id)
+		}
 	}
 
 	var due []Message
@@ -304,6 +344,9 @@ func (c *cluster) progress(cmd string) {
 	}
 }
 
+// noDisk : un disque parfait et sans mémoire, pour les tests qui ne redémarrent rien.
+func noDisk(...[][]byte) error { return nil }
+
 // TestNoeudIsole : un nœud coupé des autres se présente sans fin, mais n'est jamais élu.
 func TestNoeudIsole(t *testing.T) {
 	c := newCluster(t, 3, 1)
@@ -342,8 +385,8 @@ func TestAncienChef(t *testing.T) {
 
 // TestAncienChefPrevenu : la réponse à un battement dépassé suffit à faire reculer un ancien chef.
 func TestAncienChefPrevenu(t *testing.T) {
-	old := &Node{id: 1, peers: []int{2, 3}, role: Leader, term: 1, votedFor: 1, log: make([]Entry, 1)}
-	other := &Node{id: 2, peers: []int{1, 3}, term: 2, log: make([]Entry, 1)}
+	old := &Node{id: 1, peers: []int{2, 3}, role: Leader, term: 1, votedFor: 1, log: make([]Entry, 1), save: noDisk}
+	other := &Node{id: 2, peers: []int{1, 3}, term: 2, log: make([]Entry, 1), save: noDisk}
 
 	replies := other.Step(Message{Kind: Append, From: 1, To: 2, Term: 1})
 	if len(replies) != 1 {
@@ -360,7 +403,7 @@ func TestAncienChefPrevenu(t *testing.T) {
 func TestFigure8(t *testing.T) {
 	n := &Node{id: 1, peers: []int{2, 3, 4, 5}, role: Leader, term: 4, votedFor: 1,
 		log:  []Entry{{}, {Term: 2, Cmd: "ancienne"}},
-		next: map[int]int{2: 2, 3: 2, 4: 2, 5: 2}, match: map[int]int{}}
+		next: map[int]int{2: 2, 3: 2, 4: 2, 5: 2}, match: map[int]int{}, save: noDisk}
 
 	n.Step(Message{Kind: AppendReply, From: 2, To: 1, Term: 4, Index: 1, OK: true})
 	n.Step(Message{Kind: AppendReply, From: 3, To: 1, Term: 4, Index: 1, OK: true})
@@ -378,7 +421,7 @@ func TestFigure8(t *testing.T) {
 
 // TestVieuxMessage : un Append en retard, plus court que ce que le nœud a déjà, ne doit rien effacer.
 func TestVieuxMessage(t *testing.T) {
-	n := New(2, []int{1, 3}, func() int { return 10 })
+	n := New(2, []int{1, 3}, func() int { return 10 }, noDisk)
 	a, b := Entry{1, "a"}, Entry{1, "b"}
 	n.Step(Message{Kind: Append, From: 1, To: 2, Term: 1, Entries: []Entry{a, b}, Commit: 2})
 	n.Step(Message{Kind: Append, From: 1, To: 2, Term: 1, Entries: []Entry{a}})
@@ -392,7 +435,7 @@ func TestVieuxMessage(t *testing.T) {
 // journal d'un coup, donc les scénarios au hasard ne passent jamais par ce cas.
 func TestValideSeulementLeVerifie(t *testing.T) {
 	a, wrong := Entry{1, "a"}, Entry{1, "fausse"}
-	n := New(2, []int{1, 3}, func() int { return 10 })
+	n := New(2, []int{1, 3}, func() int { return 10 }, noDisk)
 	n.Step(Message{Kind: Append, From: 1, To: 2, Term: 1, Entries: []Entry{a, wrong}})
 	n.Step(Message{Kind: Append, From: 3, To: 2, Term: 2, Entries: []Entry{a}, Commit: 2})
 	if got := n.Committed(); !slices.Equal(got, []Entry{a}) {
