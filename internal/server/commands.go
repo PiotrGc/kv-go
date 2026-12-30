@@ -13,11 +13,21 @@ import (
 
 // command : une commande et son nombre d'arguments, nom compris, avec la convention de Redis.
 // arity > 0 : exactement arity. arity < 0 : au moins -arity. Ex. ECHO = 2 (ECHO + le message).
-// run reçoit le store partagé par tous les clients.
+// run reçoit le store partagé par tous les clients. mode ne sert qu'en cluster (V2.3, cluster.go).
 type command struct {
 	arity int
+	mode  mode
 	run   func(db *store.Store, w *bufio.Writer, args [][]byte)
 }
+
+// mode : ce qu'une commande demande à un cluster.
+type mode int
+
+const (
+	local mode = iota // rien : elle ne touche pas aux données
+	read              // le chef doit d'abord vérifier qu'il l'est encore
+	write             // elle passe par le journal de Raft. À ne jamais oublier : les nœuds deviendraient différents
+)
 
 // commands : la table des commandes, par nom en majuscules (Redis ne tient pas compte de la casse).
 // Arités reprises de Redis (commande COMMAND INFO).
@@ -25,22 +35,22 @@ var commands = map[string]command{
 	"PING":   {arity: -1, run: ping},
 	"ECHO":   {arity: 2, run: echo},
 	"AUTH":   {arity: -2, run: authUnused}, // V1.8 (auth.go) : handleConn la traite s'il y a un mot de passe
-	"SET":    {arity: -3, run: set},
-	"GET":    {arity: 2, run: get},
-	"DEL":    {arity: -2, run: del},
-	"EXISTS": {arity: -2, run: exists},
-	"INCR":   {arity: 2, run: incr},
-	"DECR":   {arity: 2, run: decr},
-	"INCRBY": {arity: 3, run: incrby},
-	"KEYS":   {arity: 2, run: keys},
+	"SET":    {arity: -3, mode: write, run: set},
+	"GET":    {arity: 2, mode: read, run: get},
+	"DEL":    {arity: -2, mode: write, run: del},
+	"EXISTS": {arity: -2, mode: read, run: exists},
+	"INCR":   {arity: 2, mode: write, run: incr},
+	"DECR":   {arity: 2, mode: write, run: decr},
+	"INCRBY": {arity: 3, mode: write, run: incrby},
+	"KEYS":   {arity: 2, mode: read, run: keys},
 	// V0.3 : l'expiration (expire.go).
-	"EXPIRE":    {arity: -3, run: expireCmd(1000)},
-	"PEXPIRE":   {arity: -3, run: expireCmd(1)},
-	"PEXPIREAT": {arity: -3, run: pexpireat},
-	"TTL":       {arity: 2, run: ttl},
-	"PTTL":      {arity: 2, run: pttl},
-	"PERSIST":   {arity: 2, run: persist},
-	"DBSIZE":    {arity: 1, run: dbsize},
+	"EXPIRE":    {arity: -3, mode: write, run: expireCmd(1000)},
+	"PEXPIRE":   {arity: -3, mode: write, run: expireCmd(1)},
+	"PEXPIREAT": {arity: -3, mode: write, run: pexpireat},
+	"TTL":       {arity: 2, mode: read, run: ttl},
+	"PTTL":      {arity: 2, mode: read, run: pttl},
+	"PERSIST":   {arity: 2, mode: write, run: persist},
+	"DBSIZE":    {arity: 1, mode: read, run: dbsize},
 	// V0.4 : la mémoire (memory.go).
 	"INFO": {arity: -1, run: info},
 	// V1.5 : la réécriture du journal (aof.go).

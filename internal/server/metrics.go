@@ -39,7 +39,7 @@ func NewMetrics(r *metrics.Registry, db *store.Store) *Metrics {
 	r.GaugeFunc("kv_go_memory_used_bytes", "Octets comptés pour la limite maxmemory (le used_memory de INFO).",
 		func() float64 { return float64(db.Used()) })
 	r.GaugeFunc("kv_go_memory_max_bytes", "La limite maxmemory en octets (0 = sans limite).",
-		func() float64 { return float64(db.MaxMemory) })
+		func() float64 { return float64(db.Limit()) })
 	db.Expired = r.Counter("kv_go_expired_keys_total", "Clés supprimées parce qu'elles avaient expiré.")
 	db.OOMRejections = r.Counter("kv_go_oom_rejections_total",
 		"Écritures refusées parce que maxmemory serait dépassée.")

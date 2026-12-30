@@ -45,6 +45,6 @@ func writeCount(w *bufio.Writer, n int64, err error) {
 // info : INFO [section] → un texte « clé:valeur » au format de Redis, dans une bulk string.
 // Seule la section « memory » existe : la section demandée est donc ignorée.
 func info(db *store.Store, w *bufio.Writer, _ [][]byte) {
-	text := fmt.Sprintf("# Memory\r\nused_memory:%d\r\nmaxmemory:%d\r\n", db.Used(), db.MaxMemory)
+	text := fmt.Sprintf("# Memory\r\nused_memory:%d\r\nmaxmemory:%d\r\n", db.Used(), db.Limit())
 	resp.WriteBulk(w, []byte(text))
 }

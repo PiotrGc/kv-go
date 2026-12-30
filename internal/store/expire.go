@@ -35,6 +35,22 @@ func (s *Store) RunExpirer(stop <-chan struct{}) {
 	}
 }
 
+// Overdue rend les clés expirées encore en mémoire. En cluster, il remplace le ménage actif, qui choisit des clés
+// au hasard (V2.3) : à la même heure, tous les nœuds trouvent les mêmes.
+// shortcut: parcourt toutes les clés qui ont une échéance, verrou de lecture tenu. À revoir au-delà du million.
+func (s *Store) Overdue() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	now := s.nowMs()
+	var keys []string
+	for k, at := range s.expires {
+		if at <= now {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
 // expireCycle fait un cycle de ménage : des tours de 20 clés, tant que plus d'un quart a expiré et
 // que le budget de temps n'est pas épuisé.
 // Le verrou est pris et rendu à chaque tour : entre deux tours, les clients peuvent passer.

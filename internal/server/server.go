@@ -50,6 +50,8 @@ type Server struct {
 	WriteTimeout time.Duration
 	// Logf écrit une ligne de journal. nil = log.Printf.
 	Logf func(format string, args ...any)
+	// Cluster : le nœud Raft de ce serveur (V2.3, voir cluster.go). nil = un kv-go seul, comme avant.
+	Cluster *Cluster
 	// Metrics : les compteurs de commandes et de clients (voir metrics.go). nil = aucune mesure.
 	Metrics *Metrics
 
@@ -74,8 +76,11 @@ func (s *Server) Serve(ln net.Listener) error {
 		s.DB = store.New()
 	}
 	// Le ménage actif tourne dans sa propre goroutine tant que le serveur tourne (V0.3).
+	// En cluster, c'est le chef qui le décide pour tous (Cluster.tick).
 	s.stopExp = make(chan struct{})
-	go s.DB.RunExpirer(s.stopExp)
+	if s.Cluster == nil {
+		go s.DB.RunExpirer(s.stopExp)
+	}
 	s.mu.Unlock()
 
 	// Sémaphore : un channel de capacité MaxClients. Prendre une place = y envoyer une valeur.
@@ -180,6 +185,8 @@ func (s *Server) handleConn(conn net.Conn) {
 			authenticated = s.auth(bw, args) || authenticated
 		case !authenticated:
 			resp.WriteError(bw, errNoAuth)
+		case s.Cluster != nil:
+			s.Cluster.execute(bw, args)
 		default:
 			execute(s.DB, bw, args)
 		}

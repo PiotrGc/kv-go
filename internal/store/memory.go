@@ -44,6 +44,21 @@ func (s *Store) fits(oldSize, newSize int64) bool {
 	return s.MaxMemory == 0 || s.used-oldSize+newSize <= s.MaxMemory
 }
 
+// Limit rend MaxMemory, et SetMaxMemory la change pendant que le serveur tourne : en cluster, chaque écriture est
+// exécutée avec la limite du chef (V2.3).
+func (s *Store) Limit() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.MaxMemory
+}
+
+// SetMaxMemory : voir Limit.
+func (s *Store) SetMaxMemory(n int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.MaxMemory = n
+}
+
 // sizeOf : la taille comptée pour key telle qu'elle est stockée, 0 si elle n'existe pas.
 // Demande le verrou.
 func (s *Store) sizeOf(key string) int64 {

@@ -53,6 +53,7 @@ redis-cli -p 6380 GET salut
 | `-appendfilename` | `appendonly.aof` | fichier du journal |
 | `-appendfsync` | `everysec` | écriture sur le disque : `always`, `everysec` ou `no` |
 | `-max-clients` | `1000` | clients connectés en même temps |
+| `-cluster-nodes`, `-cluster-id`, `-cluster-file` | vide (kv-go seul) | **expérimental** : voir [En cluster](#en-cluster-expérimental) |
 | `-metrics-addr` | vide (désactivée) | adresse de la page `/metrics` pour Prometheus (ex. `:9121` dans un conteneur). Sans mot de passe : ce port ne se publie jamais |
 
 Ctrl+C (ou SIGTERM, le signal de `docker stop`) arrête le serveur proprement : plus de nouveaux clients, les commandes en cours finissent, et le journal reçoit un dernier `fsync`.
@@ -66,6 +67,27 @@ docker run -d -p 127.0.0.1:6380:6380 --read-only --cap-drop ALL --security-opt n
 ```
 
 Le journal vit dans le volume `kv-go-data` : il survit à la suppression du conteneur. **Publier le port sur `127.0.0.1` seulement** : par défaut, kv-go n'a pas de mot de passe, et rien n'est chiffré. Pour en mettre un, monter un fichier et ajouter `-password-file` : le compte 65534 doit pouvoir le lire. `scripts/test-image.sh` vérifie tout ça sur une image construite, y compris l'arrêt propre et le rejeu dans un conteneur neuf.
+
+### En cluster (expérimental)
+
+Trois kv-go gardent les mêmes données avec l'algorithme [Raft](https://raft.github.io/raft.pdf), écrit à la main dans `internal/raft`. Si un des trois tombe, les deux autres continuent, sans perdre une écriture confirmée.
+
+```sh
+N=127.0.0.1:6381,127.0.0.1:6382,127.0.0.1:6383       # la même liste, dans le même ordre, pour les trois
+./kv-go -port 6381 -cluster-nodes $N -cluster-id 1 &
+./kv-go -port 6382 -cluster-nodes $N -cluster-id 2 &
+./kv-go -port 6383 -cluster-nodes $N -cluster-id 3 &
+redis-cli -c -p 6381 SET salut monde                 # -c : suivre tout seul la réponse MOVED vers le chef
+```
+
+- **Une écriture** répond `OK` quand deux nœuds l'ont sur leur disque (`fsync` compris). **Une lecture** attend que la majorité confirme que le chef l'est toujours : jamais de vieille valeur.
+- **Les réponses en plus :** `MOVED 0 hôte:port` (le chef est là-bas), `CLUSTERDOWN` ou `TRYAGAIN` (rien n'a été fait, réessayer), et `ERR no majority confirmed this write in time` (**on ne sait pas** : l'écriture peut encore passer, donc un `INCR` renvoyé peut compter deux fois).
+- **Vitesse** mesurée sur un seul PC, avec un `fsync` à 3 ms : 144 `SET`/s avec un client, 2 114/s avec 50 (les écritures en attente partagent un `fsync`), et 33 000 `GET`/s avec 50.
+- **Limites :**
+  - Le journal ne raccourcit jamais. Il est **aussi en mémoire**, hors de `maxmemory` : pour essayer, pas pour durer.
+  - Le fichier `raft-<n>.aof` contient les votes du nœud. L'effacer ou le copier peut faire perdre des écritures.
+  - Les données d'un `appendonly.aof` existant ne sont pas reprises, et l'éviction `allkeys-lru` est refusée.
+  - Les nœuds se parlent sur le port normal, sans chiffrement, avec le même mot de passe que les clients. Qui a ce port peut fausser le cluster.
 
 ## Commandes
 
@@ -146,6 +168,7 @@ docker run … ghcr.io/piotrgc/kv-go:v1.8 -bind 0.0.0.0 -appendfilename /data/ap
 | `internal/server` | les connexions, et la table des commandes |
 | `internal/store` | les données : valeurs, échéances, compteur de mémoire |
 | `internal/aof` | le journal : écrire, relire, réparer une fin coupée |
+| `internal/raft` | le cluster : élection, copie du journal, état sur disque. Sans réseau ni horloge, donc rejouable en test |
 | `internal/metrics` | les compteurs au format de Prometheus, et le mini serveur HTTP de `/metrics` |
 
 ## Choix techniques
@@ -166,6 +189,7 @@ docker run … ghcr.io/piotrgc/kv-go:v1.8 -bind 0.0.0.0 -appendfilename /data/ap
   - Une photo des données est écrite dans un fichier temporaire. Pendant ce temps, les écritures vont dans l'ancien journal, et sa fin est recopiée dans le nouveau au dernier moment.
   - `fsync` du fichier, renommage atomique, `fsync` du dossier : une coupure laisse soit l'ancien journal entier, soit le nouveau entier.
   - Une réécriture ratée (disque plein) garde l'ancien et l'affiche. Un fichier temporaire abandonné est supprimé au démarrage.
+- **En cluster, le journal contient la commande et l'heure du chef**, pas son effet. Chaque nœud l'exécute une fois validée, dans une seule goroutine, et ne regarde jamais sa propre horloge : sinon une clé expirerait sur un nœud et pas sur un autre. Attendre la majorité dans `OnWrite` aurait bloqué toutes les lectures, car il est appelé sous le verrou.
 - **Le parser compte des octets, pas des caractères**, et ne réserve jamais d'un coup la taille annoncée par le client : le tampon commence à 4 Kio au plus et double avec ce qui arrive. Il finit à la taille exacte de la valeur, sans place perdue.
 
 ## Benchmark
@@ -208,7 +232,7 @@ Ce que ça montre :
 - **Avec `allkeys-lru`, les heures d'utilisation ne sont pas dans le journal** : après un redémarrage, toutes les clés rejouées ont le même âge, et les premières effacées sont prises au hasard.
 - **Pendant une réécriture du journal**, la mémoire peut monter : les tables sont copiées, et les anciennes valeurs restent jusqu'à la fin. Ce n'est pas compté dans `maxmemory`. Il faut aussi la place pour les deux journaux sur le disque.
 - **La réécriture n'est testée que sous Linux** : Windows peut refuser de remplacer un fichier ouvert (l'ancien journal reste alors en service).
-- **Pas de** listes, hashes, ensembles, pub/sub, transactions, Lua, réplication ni RESP3.
+- **Pas de** listes, hashes, ensembles, pub/sub, transactions, Lua ni RESP3.
 
 ## Tests
 
@@ -223,6 +247,8 @@ Plus de 215 tests, qui couvrent :
 - des redémarrages simulés pour le journal, y compris 50 clients en parallèle ;
 - la réécriture du journal, coupée à chaque étape et pendant que 20 clients écrivent ;
 - une vraie panne d'écriture du journal, provoquée par une limite de taille de fichier du noyau (Linux) ;
+- 5000 scénarios de cluster au hasard et rejouables (messages perdus, retardés, doublés, nœuds coupés ou redémarrés, écritures coupées), avec les règles de sûreté de Raft vérifiées après chaque action ;
+- trois vrais kv-go tués, gelés ou isolés pendant que des clients écrivent (Linux) ;
 - trois cibles de fuzzing.
 
 Chaque règle importante a été vérifiée **par mutation** (on casse le code exprès, et un test doit échouer) : plus de 180 mutations, toutes détectées. Chaque version a aussi été testée à la main avec le vrai `redis-cli`.
@@ -243,3 +269,4 @@ Chaque règle importante a été vérifiée **par mutation** (on casse le code e
 - **V1.6** : une petite valeur n'occupe plus 1 Kio, et `maxmemory` compte à peu près la mémoire réelle
 - **V1.7** : éviction LRU au choix (`-maxmemory-policy allkeys-lru`), pour servir de cache
 - **V1.8** : mot de passe au choix (`-password-file`, commande `AUTH`), et petites limites pour un client inconnu
+- **V2.0 à V2.3 (branche, expérimental)** : cluster de trois nœuds avec Raft (`-cluster-nodes`)

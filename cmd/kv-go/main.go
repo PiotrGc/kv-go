@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/PiotrGc/kv-go/internal/aof"
 	"github.com/PiotrGc/kv-go/internal/metrics"
+	"github.com/PiotrGc/kv-go/internal/raft"
 	"github.com/PiotrGc/kv-go/internal/server"
 	"github.com/PiotrGc/kv-go/internal/store"
 )
@@ -39,6 +41,9 @@ func main() {
 	appendFsync := flag.String("appendfsync", "everysec", "écriture sur le disque : always, everysec ou no")
 	passwordFile := flag.String("password-file", "", "lire dans ce fichier (une ligne, 12 caractères au moins) le mot de passe que les clients donnent avec AUTH ; vide = aucun")
 	metricsAddr := flag.String("metrics-addr", "", "adresse de la page /metrics pour Prometheus (ex. :9121 dans un conteneur) ; vide = désactivée. Sans mot de passe : ce port ne doit jamais être publié")
+	clusterNodes := flag.String("cluster-nodes", "", "EXPÉRIMENTAL : les adresses de tous les nœuds du cluster, dans le même ordre partout (ex. 127.0.0.1:6381,127.0.0.1:6382,127.0.0.1:6383) ; vide = un kv-go seul")
+	clusterID := flag.Int("cluster-id", 0, "la place de ce nœud dans -cluster-nodes, à partir de 1")
+	clusterFile := flag.String("cluster-file", "", "fichier où ce nœud garde son vote et le journal du cluster : un par nœud, à ne jamais effacer ni copier (vide = raft-<cluster-id>.aof)")
 	flag.Parse()
 	// Go arrête de lire les options au premier mot isolé : avec « -appendonly false -password-file f », le mot
 	// de passe serait ignoré sans un mot. Le message ne cite pas l'argument : c'est peut-être un secret.
@@ -79,6 +84,26 @@ func main() {
 		}
 	})
 
+	nodes, err := clusterConfig(*clusterNodes, *clusterID)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if nodes != nil {
+		if *maxMemoryPolicy == "allkeys-lru" {
+			log.Fatal("-maxmemory-policy allkeys-lru est impossible en cluster : chaque nœud effacerait des clés différentes")
+		}
+		// Le journal de Raft remplace l'AOF. Une option qui ne servirait à rien est refusée, pas ignorée.
+		flag.Visit(func(f *flag.Flag) {
+			if strings.HasPrefix(f.Name, "append") {
+				log.Fatalf("-%s ne sert à rien en cluster : tout est dans -cluster-file, avec un fsync avant chaque réponse", f.Name)
+			}
+		})
+		*appendOnly = false
+		if *clusterFile == "" { // jamais le même nom pour deux nœuds lancés dans le même dossier
+			*clusterFile = fmt.Sprintf("raft-%d.aof", *clusterID)
+		}
+	}
+
 	db := store.New()
 	db.MaxMemory = limit
 	db.EvictLRU = *maxMemoryPolicy == "allkeys-lru" // avant le rejeu : les clés rejouées ont aussi leur heure
@@ -117,10 +142,33 @@ func main() {
 	if err != nil {
 		log.Fatalf("impossible d'écouter sur %s : %v", addr, err)
 	}
+	// Le cluster, après l'ouverture de la socket : le port est à nous, donc le fichier n'est pas déjà utilisé par
+	// un autre kv-go lancé avec les mêmes options.
+	var cluster *server.Cluster
+	if nodes != nil {
+		var peers []int
+		for i := range nodes {
+			if i+1 != *clusterID {
+				peers = append(peers, i+1)
+			}
+		}
+		node, raftLog, err := raft.Open(*clusterFile, *clusterID, peers, server.ElectionTimeout)
+		if err != nil {
+			log.Fatal(err)
+		}
+		cluster = server.NewCluster(db, node, *clusterID, nodes, password)
+		defer func() {
+			cluster.Close() // avant son fichier
+			if err := raftLog.Close(); err != nil {
+				log.Printf("journal du cluster : %v", err)
+			}
+		}()
+		log.Printf("cluster EXPÉRIMENTAL : nœud %d parmi %v, journal %s", *clusterID, nodes, *clusterFile)
+	}
 	log.Printf("kv-go écoute sur %s (maxmemory %s %s, appendonly %v, appendfsync %s, mot de passe %v) — Ctrl+C pour arrêter",
 		addr, *maxMemory, *maxMemoryPolicy, *appendOnly, *appendFsync, password != "")
 
-	srv := &server.Server{DB: db, MaxClients: *maxClients, Password: password}
+	srv := &server.Server{DB: db, MaxClients: *maxClients, Password: password, Cluster: cluster}
 
 	// Les métriques, seulement avec -metrics-addr, et APRÈS le rejeu du journal : les commandes rejouées
 	// ne sont pas des commandes de clients, et le rejeu peut changer db.MaxMemory. Sans l'option,
@@ -158,7 +206,13 @@ func main() {
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
 
+	var clusterDone <-chan struct{} // nil sans cluster : un channel nil n'est jamais prêt
+	if cluster != nil {
+		clusterDone = cluster.Done()
+	}
 	select {
+	case <-clusterDone:
+		log.Fatalf("cluster : ce nœud s'arrête, il repartira de son fichier : %v", cluster.Err())
 	case err := <-errc:
 		if err != nil {
 			log.Fatal(err)
@@ -186,6 +240,33 @@ func listenAddr(bind string, port int) (string, error) {
 	}
 	// JoinHostPort met une adresse IPv6 entre crochets : « [::1]:6380 ».
 	return net.JoinHostPort(bind, strconv.Itoa(port)), nil
+}
+
+// clusterConfig lit -cluster-nodes et vérifie -cluster-id. Rend nil sans cluster.
+func clusterConfig(list string, id int) ([]string, error) {
+	if list == "" {
+		if id != 0 {
+			return nil, errors.New("-cluster-id sans -cluster-nodes")
+		}
+		return nil, nil
+	}
+	nodes := strings.Split(list, ",")
+	seen := map[string]bool{}
+	for _, n := range nodes {
+		host, port, err := net.SplitHostPort(n)
+		if err != nil || host == "" || port == "" || seen[n] {
+			return nil, fmt.Errorf("-cluster-nodes : adresse invalide ou en double %q (attendu : hôte:port)", n)
+		}
+		seen[n] = true
+	}
+	// Avec 2 nœuds, la majorité est 2 : une seule panne arrête tout, donc c'est pire qu'un kv-go seul.
+	if len(nodes) < 3 || len(nodes)%2 == 0 {
+		return nil, fmt.Errorf("-cluster-nodes : %d nœuds, il en faut 3 (ou 5)", len(nodes))
+	}
+	if id < 1 || id > len(nodes) {
+		return nil, fmt.Errorf("-cluster-id doit être entre 1 et %d", len(nodes))
+	}
+	return nodes, nil
 }
 
 // units : les suffixes de taille de Redis (fonction memtoull). Attention : « k » vaut 1000 et
