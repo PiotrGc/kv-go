@@ -64,6 +64,12 @@ func (n *Node) persist(msgs []Message) []Message {
 		cmds = append(cmds, line("VOTE", strconv.FormatUint(n.term, 10), strconv.Itoa(n.votedFor)))
 	}
 	for i := n.savedLog + 1; i <= n.last(); i++ {
+		// Propose refuse déjà ces commandes, mais une entrée peut aussi venir d'un autre nœud. S'arrêter ici
+		// laisse un fichier lisible ; l'écrire empêcherait tout redémarrage.
+		if len(n.log[i].Cmd) > resp.MaxBulk {
+			n.err = fmt.Errorf("entrée %d trop grosse pour être relue : %d octets", i, len(n.log[i].Cmd))
+			return nil
+		}
 		cmds = append(cmds, line("ENTRY", strconv.Itoa(i), strconv.FormatUint(n.log[i].Term, 10), n.log[i].Cmd))
 	}
 	if len(cmds) == 0 {

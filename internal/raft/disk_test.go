@@ -100,3 +100,19 @@ func TestDisqueEnPanne(t *testing.T) {
 		t.Fatalf("commande acceptée sans disque : %v", msgs)
 	}
 }
+
+// TestEntreeTropGrosse : une entrée impossible à relire, reçue d'un autre nœud, arrête celui-ci sans abîmer
+// son fichier : il peut redémarrer.
+func TestEntreeTropGrosse(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "raft")
+	n := open(t, path)
+	a := Entry{1, "a"}
+	n.Step(Message{Kind: Append, From: 1, To: 2, Term: 1, Entries: []Entry{a}})
+	big := Entry{1, strings.Repeat("x", resp.MaxBulk+1)}
+	if got := n.Step(Message{Kind: Append, From: 1, To: 2, Term: 1, Index: 1, LogTerm: 1, Entries: []Entry{big}}); got != nil || n.Err() == nil {
+		t.Fatalf("réponse %v et erreur %v : l'entrée aurait dû être refusée", got, n.Err())
+	}
+	if n = open(t, path); !slices.Equal(n.log, []Entry{{}, a}) {
+		t.Fatalf("%d entrées relues, 1 attendue", n.last())
+	}
+}
