@@ -38,13 +38,19 @@ func TestEntreesDeterministes(t *testing.T) {
 		{1200, 0, "INCR k", ":1\r\n"},
 	} {
 		chef.now = e.now
-		chef.db.SetMaxMemory(e.limit)
+		chef.limit = e.limit
 		if got := string(c.exec(chef.encode(args(e.cmd)))); got != e.want {
 			t.Errorf("ligne %d, %s : %q, attendu %q", i, e.cmd, got, e.want)
 		}
 		if e.cmd == purge && c.db.Len() != 1 {
 			t.Errorf("%d clés après le ménage, 1 attendue", c.db.Len())
 		}
+	}
+	// Après les entrées d'un autre chef, ce nœud garde sa propre limite, et c'est elle qu'il donnera s'il est élu.
+	c.limit = 777
+	c.exec(chef.encode(args("SET k 1")))
+	if _, _, limit, _ := decodeEntry(c.encode(args("GET k"))); limit != 777 || c.db.Limit() != 777 {
+		t.Errorf("limite de l'entrée %d et du store %d, 777 attendu", limit, c.db.Limit())
 	}
 	if got := c.exec("n'importe quoi"); got != nil {
 		t.Errorf("entrée illisible : %q", got)
@@ -117,4 +123,18 @@ func relire(t *testing.T, b []byte) [][]byte {
 func TestRaftSansCluster(t *testing.T) {
 	c := connecter(t, lancer(t, &Server{}))
 	echanger(t, c, cmd("RAFT"), "-ERR unknown command 'RAFT', with args beginning with: \r\n")
+}
+
+// TestCommandeFausseHorsJournal : une commande au mauvais nombre d'arguments répond son erreur sans passer par le
+// journal. Ici, personne ne lit c.requests : si elle y allait, le test resterait bloqué.
+func TestCommandeFausseHorsJournal(t *testing.T) {
+	c := &Cluster{db: store.New(), requests: make(chan *request), done: make(chan struct{})}
+	time.AfterFunc(5*time.Second, func() { close(c.done) })
+	var buf bytes.Buffer
+	w := bufio.NewWriter(&buf)
+	c.execute(w, args("SET k"))
+	w.Flush()
+	if want := "-" + wrongArgs("SET") + "\r\n"; buf.String() != want {
+		t.Errorf("%q, attendu %q", buf.String(), want)
+	}
 }

@@ -73,10 +73,12 @@ Le journal vit dans le volume `kv-go-data` : il survit à la suppression du cont
 Trois kv-go gardent les mêmes données avec l'algorithme [Raft](https://raft.github.io/raft.pdf), écrit à la main dans `internal/raft`. Si un des trois tombe, les deux autres continuent, sans perdre une écriture confirmée.
 
 ```sh
+(umask 077; openssl rand -hex 16 > mdp)               # un mot de passe, obligatoire en cluster
 N=127.0.0.1:6381,127.0.0.1:6382,127.0.0.1:6383       # la même liste, dans le même ordre, pour les trois
-./kv-go -port 6381 -cluster-nodes $N -cluster-id 1 &
-./kv-go -port 6382 -cluster-nodes $N -cluster-id 2 &
-./kv-go -port 6383 -cluster-nodes $N -cluster-id 3 &
+./kv-go -port 6381 -password-file mdp -cluster-nodes $N -cluster-id 1 &
+./kv-go -port 6382 -password-file mdp -cluster-nodes $N -cluster-id 2 &
+./kv-go -port 6383 -password-file mdp -cluster-nodes $N -cluster-id 3 &
+export REDISCLI_AUTH=$(cat mdp)
 redis-cli -c -p 6381 SET salut monde                 # -c : suivre tout seul la réponse MOVED vers le chef
 ```
 
@@ -87,7 +89,7 @@ redis-cli -c -p 6381 SET salut monde                 # -c : suivre tout seul la 
   - Le journal ne raccourcit jamais. Il est **aussi en mémoire**, hors de `maxmemory` : pour essayer, pas pour durer.
   - Le fichier `raft-<n>.aof` contient les votes du nœud. L'effacer ou le copier peut faire perdre des écritures.
   - Les données d'un `appendonly.aof` existant ne sont pas reprises, et l'éviction `allkeys-lru` est refusée.
-  - Les nœuds se parlent sur le port normal, sans chiffrement, avec le même mot de passe que les clients. Qui a ce port peut fausser le cluster.
+  - Les nœuds se parlent sur le port normal, sans chiffrement, avec le même mot de passe que les clients. Qui a ce mot de passe peut se faire passer pour un nœud et fausser le cluster.
 
 ## Commandes
 

@@ -381,15 +381,25 @@ func TestClusterTue(t *testing.T) {
 		})
 	}
 
+	// progress attend 20 nouvelles écritures confirmées : un temps fixe ne prouverait rien sur une machine lente.
+	progress := func() {
+		t.Helper()
+		count := func() int { mu.Lock(); defer mu.Unlock(); return len(confirmed) }
+		start := count()
+		for end := time.Now().Add(20 * time.Second); count() < start+20; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("%d écritures en 20 s, 20 attendues : le cluster n'avance plus", count()-start)
+			}
+		}
+	}
 	for round := range 6 {
 		victim := c.leader(-1)
 		if round%3 == 2 {
 			victim = (victim + 1) % 3 // un suiveur
 		}
-		time.Sleep(200 * time.Millisecond)
+		progress()
 		c.kill(victim)
-		c.leader(victim) // les deux autres repartent sans lui
-		time.Sleep(200 * time.Millisecond)
+		progress() // les deux autres repartent sans lui
 		c.start(victim)
 	}
 	close(stop)
@@ -414,9 +424,6 @@ func TestClusterTue(t *testing.T) {
 		}
 	}
 	verify("après six pannes")
-	if len(confirmed) < 100 {
-		t.Fatalf("seulement %d écritures : l'essai ne prouve rien", len(confirmed))
-	}
 
 	for i := range 3 {
 		c.kill(i)

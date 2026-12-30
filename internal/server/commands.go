@@ -57,6 +57,11 @@ var commands = map[string]command{
 	"BGREWRITEAOF": {arity: 1, run: bgrewriteaof},
 }
 
+// accepts dit si n arguments, nom compris, conviennent à la commande.
+func (c command) accepts(n int) bool {
+	return n == c.arity || c.arity < 0 && n >= -c.arity
+}
+
 // execute trouve la commande, vérifie son nombre d'arguments, puis l'exécute.
 // Une erreur ici (commande inconnue, mauvais nombre d'arguments) ne ferme pas la connexion.
 func execute(db *store.Store, w *bufio.Writer, args [][]byte) {
@@ -66,7 +71,7 @@ func execute(db *store.Store, w *bufio.Writer, args [][]byte) {
 		resp.WriteError(w, unknownCommand(args))
 		return
 	}
-	if (cmd.arity > 0 && len(args) != cmd.arity) || (cmd.arity < 0 && len(args) < -cmd.arity) {
+	if !cmd.accepts(len(args)) {
 		resp.WriteError(w, wrongArgs(name))
 		return
 	}

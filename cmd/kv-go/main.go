@@ -89,6 +89,11 @@ func main() {
 		log.Fatal(err)
 	}
 	if nodes != nil {
+		// Les nœuds se parlent sur le port des clients. Sans mot de passe, n'importe quel programme qui le joint
+		// pourrait se faire passer pour un nœud, et rendre les données différentes sans que rien ne le montre.
+		if password == "" {
+			log.Fatal("-cluster-nodes demande -password-file, avec le même mot de passe sur tous les nœuds")
+		}
 		if *maxMemoryPolicy == "allkeys-lru" {
 			log.Fatal("-maxmemory-policy allkeys-lru est impossible en cluster : chaque nœud effacerait des clés différentes")
 		}

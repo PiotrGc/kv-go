@@ -58,6 +58,7 @@ func TestMotDePasseJamaisIgnore(t *testing.T) {
 		"-password-file=",                         // une variable vide dans un fichier Compose
 		"-appendonly false -password-file absent", // Go arrête de lire les options à « false »
 		"-password-file absent",
+		"-cluster-nodes a:1,b:1,c:1 -cluster-id 1", // un cluster sans mot de passe
 	} {
 		ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
 		// Le programme lancé est ce test lui-même, jamais une entrée extérieure.

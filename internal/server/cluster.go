@@ -52,6 +52,7 @@ type Cluster struct {
 	addrs    []string // l'adresse de chaque nœud, le n° 1 en premier : elle sert aux clients et aux autres nœuds
 	password string
 	db       *store.Store
+	limit    int64 // le -maxmemory de CE nœud : il sert quand ce nœud est chef
 
 	in       chan raft.Message         // reçus des autres nœuds
 	out      map[int]chan raft.Message // à envoyer, un channel par nœud
@@ -82,7 +83,7 @@ type request struct {
 // NewCluster fait démarrer le nœud id. À appeler avant Serve. db doit être vide, node vient d'être ouvert : les
 // données se reconstruisent à partir de son journal, dès qu'un chef dit jusqu'où il est validé.
 func NewCluster(db *store.Store, node *raft.Node, id int, addrs []string, password string) *Cluster {
-	c := &Cluster{id: id, addrs: addrs, password: password, db: db, node: node,
+	c := &Cluster{id: id, addrs: addrs, password: password, db: db, limit: db.Limit(), node: node,
 		in: make(chan raft.Message, 256), out: map[int]chan raft.Message{}, requests: make(chan *request),
 		stop: make(chan struct{}), done: make(chan struct{}), writes: map[int]*request{}}
 	db.Now = func() time.Time { return time.UnixMilli(c.now) }
@@ -124,12 +125,14 @@ func (c *Cluster) execute(w *bufio.Writer, args [][]byte) {
 		}
 		return
 	}
-	mode := commands[name].mode
-	if mode == local {
-		execute(c.db, w, args) // PING, INFO… et les commandes inconnues, qui rendent leur erreur
+	cmd := commands[name]
+	if cmd.mode == local || !cmd.accepts(len(args)) {
+		// PING, INFO… et les commandes inconnues ou mal formées : elles rendent leur erreur sans toucher aux
+		// données, donc sans remplir le journal.
+		execute(c.db, w, args)
 		return
 	}
-	r := &request{args: args, write: mode == write, reply: make(chan []byte, 1), deadline: time.Now().Add(clusterWait)}
+	r := &request{args: args, write: cmd.mode == write, reply: make(chan []byte, 1), deadline: time.Now().Add(clusterWait)}
 	select {
 	case c.requests <- r:
 	case <-c.done:
@@ -231,7 +234,7 @@ func (c *Cluster) clock() { c.now = max(c.now, time.Now().UnixMilli()) }
 
 // encode prépare une entrée du journal : « heure limite-de-mémoire commande », la commande au format RESP.
 func (c *Cluster) encode(args [][]byte) string {
-	head := fmt.Sprintf("%d %d ", c.now, c.db.Limit())
+	head := fmt.Sprintf("%d %d ", c.now, c.limit)
 	return string(resp.AppendCommand([]byte(head), args))
 }
 
@@ -314,7 +317,10 @@ func (c *Cluster) exec(cmd string) []byte {
 		return nil
 	}
 	c.now = now
+	// Seulement pour cette entrée. La garder ferait oublier à ce nœud sa propre limite : devenu chef, il
+	// imposerait celle de l'ancien.
 	c.db.SetMaxMemory(limit)
+	defer c.db.SetMaxMemory(c.limit)
 	if string(args[0]) == purge {
 		c.db.Del(c.db.Overdue()...)
 		return nil
