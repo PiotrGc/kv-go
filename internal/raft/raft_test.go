@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -28,6 +29,7 @@ type cluster struct {
 	net     []flight
 	calm    bool         // vrai : plus de pertes, de retards ni de coupures
 	stopped []int        // jusqu'à quel tick le nœud est arrêté (il garde sa mémoire, sauf si restart l'efface)
+	small   bool         // messages d'une ou deux entrées
 	disks   [][][][]byte // les lignes écrites sur le disque de chaque nœud : tout ce qui survit à un redémarrage
 	cut     []int        // jusqu'à quel tick le nœud est isolé : il tourne, mais rien ne passe
 
@@ -36,6 +38,8 @@ type cluster struct {
 	before    []snapshot     // l'état de chaque nœud après sa dernière action
 	committed []commit       // toutes les entrées validées, dans l'ordre ; committed[0] est vide
 	applied   []int          // combien d'entrées chaque nœud a appliquées
+	reads     []read         // les lectures en attente de confirmation
+	served    int            // combien de lectures ont été confirmées
 	figure8   int            // combien de fois un chef avait une ancienne entrée sur la majorité sans pouvoir la valider
 }
 
@@ -46,6 +50,15 @@ type snapshot struct {
 	log  []Entry
 }
 
+// read : une lecture demandée au nœud id, chef du mandat term, au tour round. Elle doit voir au moins les want
+// premières entrées : celles qui étaient déjà validées quelque part au moment de la demande.
+type read struct {
+	id    int
+	term  uint64
+	round uint64
+	want  int
+}
+
 // commit : une entrée validée, et le mandat du chef qui l'a validée en premier.
 type commit struct {
 	Entry
@@ -53,7 +66,7 @@ type commit struct {
 }
 
 func newCluster(t *testing.T, size int, seed uint64) *cluster {
-	c := &cluster{t: t, rng: rand.New(rand.NewPCG(seed, 0)), nodes: make([]*Node, size+1), disks: make([][][][]byte, size+1),
+	c := &cluster{t: t, rng: rand.New(rand.NewPCG(seed, 0)), small: seed%4 < 2, nodes: make([]*Node, size+1), disks: make([][][][]byte, size+1),
 		stopped: make([]int, size+1), cut: make([]int, size+1), leaders: map[uint64]int{},
 		before: make([]snapshot, size+1), committed: make([]commit, 1), applied: make([]int, size+1)}
 	for id := 1; id <= size; id++ {
@@ -83,6 +96,11 @@ func (c *cluster) start(id int) {
 		if err := n.replay(l); err != nil {
 			c.fail("le nœud %d ne peut pas relire son disque : %v", id, err)
 		}
+	}
+	// Un scénario sur deux envoie le journal par tout petits morceaux : les nœuds restent plus longtemps à moitié
+	// à jour, et c'est la seule façon de passer par le piège de la figure 8.
+	if c.small && !c.calm {
+		n.batch = 1 + c.rng.IntN(2)
 	}
 	c.nodes[id] = n
 	c.applied[id] = 0 // les données étaient en mémoire : il les refait en appliquant tout depuis le début
@@ -128,6 +146,21 @@ func (c *cluster) check(id int) {
 	}
 	n, old := c.nodes[id], c.before[id]
 	fresh := n.Committed()
+
+	// Lectures sûres : une lecture confirmée voit tout ce qui était validé quand elle a été demandée, même si
+	// c'est un autre chef qui l'a validé.
+	c.reads = slices.DeleteFunc(c.reads, func(r read) bool {
+		if r.id != id || n.term == r.term && n.role == Leader && n.Confirmed() < r.round {
+			return false
+		}
+		if n.term == r.term && n.role == Leader {
+			c.served++
+			if got := c.applied[id] + len(fresh); got < r.want {
+				c.fail("vieille lecture : le chef %d (mandat %d) voit %d entrées, %d étaient validées", id, r.term, got, r.want)
+			}
+		}
+		return true // confirmée, ou abandonnée parce que ce nœud n'est plus chef
+	})
 	if len(fresh) == 0 && n.term == old.term && n.role == old.role && slices.Equal(n.log, old.log) {
 		return
 	}
@@ -216,7 +249,11 @@ func (c *cluster) fail(format string, args ...any) {
 
 // propose donne une commande unique au nœud id, et dit s'il l'a acceptée (il est, ou se croit, chef).
 func (c *cluster) propose(id int, cmd string) bool {
-	msgs, ok := c.nodes[id].Propose(cmd)
+	want := len(c.committed) - 1
+	_, round, msgs, ok := c.nodes[id].Propose(cmd)
+	if ok {
+		c.reads = append(c.reads, read{id, c.nodes[id].Term(), round, want})
+	}
 	c.send(msgs)
 	c.check(id)
 	return ok
@@ -272,6 +309,9 @@ func (c *cluster) heal() {
 	c.calm = true
 	clear(c.stopped)
 	clear(c.cut)
+	for _, n := range c.nodes[1:] {
+		n.batch = MaxEntries
+	}
 }
 
 // run avance de n ticks.
@@ -309,9 +349,10 @@ func (c *cluster) leader() int {
 // jour (sinon, un cluster qui ne fait jamais rien passerait le test).
 // À 3 nœuds, une seule voix en plus de la sienne suffit : les votes comptés en double ne se voient qu'à 5.
 func TestSurete(t *testing.T) {
-	var entries, figure8 atomic.Int64 // les scénarios tournent en parallèle, chacun avec son cluster
+	var entries, figure8, served atomic.Int64 // les scénarios tournent en parallèle, chacun avec son cluster
 	t.Cleanup(func() {
-		t.Logf("%d entrées validées pendant les pannes, %d passages par le piège de la figure 8", entries.Load(), figure8.Load())
+		t.Logf("%d entrées validées pendant les pannes, %d lectures confirmées, %d passages par le piège de la figure 8",
+			entries.Load(), served.Load(), figure8.Load())
 	})
 	for seed := range uint64(5000) {
 		t.Run(fmt.Sprintf("graine=%d", seed), func(t *testing.T) {
@@ -319,6 +360,7 @@ func TestSurete(t *testing.T) {
 			c := newCluster(t, 3+2*int(seed%2), seed)
 			c.run(400)
 			entries.Add(int64(len(c.committed) - 1))
+			served.Add(int64(c.served))
 			c.heal()
 			c.run(300)
 			c.progress("après les pannes")
@@ -372,9 +414,9 @@ func TestAncienChef(t *testing.T) {
 
 	c.cut[old] = c.now + 200
 	c.run(199)
-	// Isolé, il se croit encore chef : c'est normal, il ne sait rien du nouveau mandat.
-	if c.nodes[old].Role() != Leader || c.nodes[old].Term() != term {
-		t.Fatalf("l'ancien chef isolé a changé : rôle %d, mandat %d", c.nodes[old].Role(), c.nodes[old].Term())
+	// Isolé, il s'est retiré : personne ne lui répond. Sans ça, ses clients attendraient pour rien.
+	if c.nodes[old].Role() == Leader || c.nodes[old].Leader() != 0 {
+		t.Fatalf("l'ancien chef isolé ne s'est pas retiré : rôle %d, chef %d", c.nodes[old].Role(), c.nodes[old].Leader())
 	}
 
 	c.run(20)
@@ -401,20 +443,27 @@ func TestAncienChefPrevenu(t *testing.T) {
 // TestFigure8 rejoue le piège de l'article : l'entrée « ancienne » est sur la majorité, mais elle vient
 // d'un ancien mandat. Le chef ne doit la valider qu'avec une entrée de son propre mandat.
 func TestFigure8(t *testing.T) {
-	n := &Node{id: 1, peers: []int{2, 3, 4, 5}, role: Leader, term: 4, votedFor: 1,
-		log:  []Entry{{}, {Term: 2, Cmd: "ancienne"}},
-		next: map[int]int{2: 2, 3: 2, 4: 2, 5: 2}, match: map[int]int{}, save: noDisk}
-
-	n.Step(Message{Kind: AppendReply, From: 2, To: 1, Term: 4, Index: 1, OK: true})
-	n.Step(Message{Kind: AppendReply, From: 3, To: 1, Term: 4, Index: 1, OK: true})
-	if got := n.Committed(); len(got) != 0 {
-		t.Fatalf("%v validée sur 3 nœuds, alors qu'un autre chef pourrait encore l'effacer", got)
+	n := New(1, []int{2, 3, 4, 5}, func() int { return 1 }, noDisk)
+	n.replay(line("VOTE", "3", "0"))
+	n.replay(line("ENTRY", "1", "2", "ancienne"))
+	n.Tick() // candidat au mandat 4
+	for _, p := range []int{2, 3} {
+		n.Step(Message{Kind: VoteReply, From: p, To: 1, Term: 4, OK: true})
 	}
 
-	n.Propose("nouvelle")
-	n.Step(Message{Kind: AppendReply, From: 2, To: 1, Term: 4, Index: 2, OK: true})
-	n.Step(Message{Kind: AppendReply, From: 3, To: 1, Term: 4, Index: 2, OK: true})
-	if got := n.Committed(); len(got) != 2 {
+	ack := func(index int) []Entry {
+		for _, p := range []int{2, 3} {
+			n.Step(Message{Kind: AppendReply, From: p, To: 1, Term: 4, Index: index, OK: true, Round: n.round})
+		}
+		return n.Committed()
+	}
+	if got := ack(1); len(got) != 0 {
+		t.Fatalf("%v validée sur 3 nœuds, alors qu'un autre chef pourrait encore l'effacer", got)
+	}
+	if n.Confirmed() != 0 {
+		t.Fatal("lecture confirmée par un chef qui ne sait pas encore ce qui est validé")
+	}
+	if got := ack(2); len(got) != 2 { // l'entrée 2 est l'entrée vide du mandat 4
 		t.Fatalf("%v validées, les deux étaient attendues", got)
 	}
 }
@@ -431,8 +480,8 @@ func TestVieuxMessage(t *testing.T) {
 }
 
 // TestValideSeulementLeVerifie : le chef a validé 2 entrées, mais ce message n'en vérifie qu'une. La 2e du
-// suiveur vient peut-être d'un ancien chef : il ne doit pas la valider. Aujourd'hui le chef envoie tout son
-// journal d'un coup, donc les scénarios au hasard ne passent jamais par ce cas.
+// suiveur vient peut-être d'un ancien chef : il ne doit pas la valider. Ça arrive
+// quand le journal est trop long pour un seul message, ce que les scénarios au hasard ne font pas.
 func TestValideSeulementLeVerifie(t *testing.T) {
 	a, wrong := Entry{1, "a"}, Entry{1, "fausse"}
 	n := New(2, []int{1, 3}, func() int { return 10 }, noDisk)
@@ -440,5 +489,45 @@ func TestValideSeulementLeVerifie(t *testing.T) {
 	n.Step(Message{Kind: Append, From: 3, To: 2, Term: 2, Entries: []Entry{a}, Commit: 2})
 	if got := n.Committed(); !slices.Equal(got, []Entry{a}) {
 		t.Fatalf("%v validées, seule %v est vérifiée", got, a)
+	}
+}
+
+// TestMessageBorne : un gros retard part en plusieurs messages, chacun sous la limite, et finit par arriver.
+func TestMessageBorne(t *testing.T) {
+	c := newCluster(t, 3, 1)
+	c.heal()
+	c.run(100)
+	cmds := make([]string, 3*MaxEntries)
+	leader := c.nodes[c.leader()]
+	if _, _, msgs, _ := leader.Propose(cmds...); len(msgs[0].Entries) != MaxEntries {
+		t.Fatalf("%d entrées dans un message, %d au plus", len(msgs[0].Entries), MaxEntries)
+	}
+	leader.Propose(strings.Repeat("x", maxBytes), "après") // le gros part seul, mais il part
+	c.run(60)
+	c.progress("rattrapé")
+}
+
+// TestMessagesFaux : ce qui arrive du réseau ne fait ni planter le nœud, ni voter un inconnu.
+func TestMessagesFaux(t *testing.T) {
+	n := New(1, []int{2, 3}, func() int { return 1 }, noDisk)
+	n.Tick()
+	n.Step(Message{Kind: VoteReply, From: 9, To: 1, Term: 1, OK: true}) // inconnu
+	n.Step(Message{Kind: VoteReply, From: 2, To: 3, Term: 1, OK: true}) // pas pour nous
+	if n.Role() == Leader {
+		t.Fatal("élu par un inconnu")
+	}
+	n.Step(Message{Kind: VoteReply, From: 2, To: 1, Term: 1, OK: true})
+	n.Step(Message{Kind: AppendReply, From: 2, To: 1, Term: 1, Index: 99, OK: true})
+	n.Step(Message{Kind: Append, From: 2, To: 1, Term: 1, Index: -1})
+	n.Propose("x")
+	if n.Role() != Leader || len(n.Committed()) != 0 {
+		t.Fatal("un message faux a changé l'état du chef")
+	}
+
+	// Un chef qui contredit une entrée validée : le nœud s'arrête au lieu de diverger.
+	n = New(2, []int{1, 3}, func() int { return 10 }, noDisk)
+	n.Step(Message{Kind: Append, From: 1, To: 2, Term: 1, Entries: []Entry{{1, "a"}}, Commit: 1})
+	if got := n.Step(Message{Kind: Append, From: 3, To: 2, Term: 2, Entries: []Entry{{2, "b"}}}); got != nil || n.Err() == nil {
+		t.Fatalf("réponse %v, erreur %v", got, n.Err())
 	}
 }

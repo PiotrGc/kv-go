@@ -58,6 +58,9 @@ func Open(path string, id int, peers []int, nextTimeout func() int) (*Node, *aof
 // elle ne rend rien et arrête le nœud : promettre un vote ou une copie qui n'est pas sur le disque peut
 // donner deux chefs, ou perdre une écriture validée. Pour les autres, il est simplement en panne.
 func (n *Node) persist(msgs []Message) []Message {
+	if n.err != nil {
+		return nil // l'action elle-même a échoué (voir accept) : ne rien écrire, ne rien promettre
+	}
 	var cmds [][][]byte
 	// Le mandat d'abord : si une panne coupe l'écriture, le début seul reste cohérent.
 	if n.term != n.savedTerm || n.votedFor != n.savedVote {

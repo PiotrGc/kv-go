@@ -17,7 +17,12 @@
 // Doc : https://raft.github.io/raft.pdf (figure 2 : toutes les règles)
 package raft
 
-import "github.com/PiotrGc/kv-go/internal/resp"
+import (
+	"errors"
+	"slices"
+
+	"github.com/PiotrGc/kv-go/internal/resp"
+)
 
 // Role : ce qu'un nœud fait en ce moment.
 type Role int
@@ -61,11 +66,19 @@ type Message struct {
 	Entries []Entry // Append : les entrées à copier
 	Commit  int     // Append : jusqu'où le chef a validé
 	OK      bool    // réponses : vote accordé, ou entrées copiées
+	Round   uint64  // Append : le tour de confirmation du chef ; AppendReply le renvoie tel quel (voir Confirmed)
 }
 
 // HeartbeatTicks : un chef envoie un battement tous les 3 ticks. Les délais d'élection doivent être
 // nettement plus longs, sinon un battement perdu suffit à lancer une élection.
 const HeartbeatTicks = 3
+
+// Un Append est limité en nombre d'entrées et en octets (il s'arrête après l'entrée qui dépasse) : encodé, il
+// doit passer sous les limites du parser RESP (1024 arguments, 16 Mio). La suite part au message suivant.
+const (
+	MaxEntries = 500
+	maxBytes   = 4 << 20
+)
 
 // nobody : « je n'ai pas encore voté dans ce mandat ». Les numéros de nœud commencent donc à 1.
 const nobody = 0
@@ -92,8 +105,15 @@ type Node struct {
 	applied int // toutes les entrées jusqu'ici ont été rendues par Committed
 
 	// Chef seulement, remis à zéro à chaque élection.
-	next  map[int]int // la prochaine entrée à envoyer à ce nœud (un pari, corrigé par ses réponses)
-	match map[int]int // la dernière entrée copiée chez ce nœud (une certitude)
+	next  map[int]int    // la prochaine entrée à envoyer à ce nœud (un pari, corrigé par ses réponses)
+	match map[int]int    // la dernière entrée copiée chez ce nœud (une certitude)
+	acked map[int]uint64 // le dernier tour auquel ce nœud a répondu (voir Confirmed)
+	heard map[int]bool   // qui a répondu depuis le dernier contrôle (voir tick)
+	since int            // ticks depuis ce contrôle
+
+	batch  int    // entrées par message : MaxEntries, moins dans les tests pour passer par plus de cas
+	round  uint64 // le dernier tour de confirmation lancé
+	leader int    // le chef de ce mandat, s'il est connu (sinon nobody)
 
 	role  Role
 	votes map[int]bool // candidat : qui a voté pour lui. Un ensemble, car une réponse peut arriver en double
@@ -109,7 +129,7 @@ type Node struct {
 // save doit écrire toutes les commandes, dans l'ordre, et ne rendre nil que si elles sont sur le disque.
 // Pour un vrai fichier, et pour retrouver l'état d'avant un redémarrage : Open.
 func New(id int, peers []int, nextTimeout func() int, save func(cmds ...[][]byte) error) *Node {
-	return &Node{id: id, peers: peers, save: save, log: make([]Entry, 1), nextTimeout: nextTimeout, timeout: nextTimeout()}
+	return &Node{id: id, peers: peers, save: save, log: make([]Entry, 1), batch: MaxEntries, nextTimeout: nextTimeout, timeout: nextTimeout()}
 }
 
 // Role rend le rôle actuel du nœud.
@@ -118,6 +138,9 @@ func (n *Node) Role() Role { return n.role }
 // Term rend le mandat actuel du nœud.
 func (n *Node) Term() uint64 { return n.term }
 
+// Leader rend le numéro du chef de ce mandat, ou 0 si ce nœud ne le connaît pas.
+func (n *Node) Leader() int { return n.leader }
+
 // Err rend l'erreur de disque qui a arrêté le nœud, ou nil. Un nœud arrêté ne répond plus à rien : ce qu'il a
 // en mémoire n'est peut-être pas sur le disque. Il faut le recréer à partir du fichier.
 func (n *Node) Err() error { return n.err }
@@ -125,17 +148,45 @@ func (n *Node) Err() error { return n.err }
 // last rend le numéro de la dernière entrée du journal, 0 s'il est vide.
 func (n *Node) last() int { return len(n.log) - 1 }
 
-// Propose ajoute une commande au journal et rend les messages qui la copient aux autres. ok est faux si ce
-// nœud n'est pas chef, ou si la commande dépasse resp.MaxBulk : elle serait écrite sur le disque, mais
-// refusée à la relecture, et le nœud ne redémarrerait plus. ok ne veut PAS dire que la commande est validée : si ce chef est remplacé avant,
-// elle peut disparaître. Elle n'est sûre que quand Committed la rend.
-func (n *Node) Propose(cmd string) (msgs []Message, ok bool) {
-	if n.role != Leader || n.err != nil || len(cmd) > resp.MaxBulk {
-		return nil, false
+// Propose ajoute des commandes au journal et rend les messages qui les copient aux autres. La première aura
+// le numéro first, et round est le tour de confirmation lancé par ces messages : sans commande, Propose sert
+// donc à préparer une lecture (voir Confirmed). Plusieurs commandes d'un coup ne coûtent qu'un fsync.
+//
+// ok est faux si ce nœud n'est pas chef, ou si une commande dépasse resp.MaxBulk : elle serait écrite sur le
+// disque, mais refusée à la relecture, et le nœud ne redémarrerait plus. ok ne veut PAS dire que les commandes
+// sont validées : si ce chef est remplacé avant, elles peuvent disparaître. Elles ne sont sûres que quand
+// Committed les rend.
+func (n *Node) Propose(cmds ...string) (first int, round uint64, msgs []Message, ok bool) {
+	tooBig := func(cmd string) bool { return len(cmd) > resp.MaxBulk }
+	if n.role != Leader || n.err != nil || slices.ContainsFunc(cmds, tooBig) {
+		return 0, 0, nil, false
 	}
-	n.log = append(n.log, Entry{Term: n.term, Cmd: cmd})
+	first = n.last() + 1
+	for _, cmd := range cmds {
+		n.log = append(n.log, Entry{Term: n.term, Cmd: cmd})
+	}
+	n.round++
 	msgs = n.persist(n.replicate())
-	return msgs, n.err == nil
+	return first, n.round, msgs, n.err == nil
+}
+
+// Confirmed rend le dernier tour auquel la majorité a répondu, ou 0. Une lecture demandée au tour r est sûre dès
+// que Confirmed() >= r et que tout ce que Committed a rendu est appliqué. Sans cette attente, un ancien chef
+// isolé donnerait une vieille valeur : il ne sait pas qu'un autre a été élu. Si la majorité lui répond APRÈS la
+// demande, c'est qu'aucun autre chef n'avait encore été élu à ce moment-là.
+//
+// Il faut aussi avoir validé une entrée de son mandat : avant, un nouveau chef a bien toutes les entrées
+// validées, mais il ne sait pas encore lesquelles le sont.
+func (n *Node) Confirmed() uint64 {
+	if n.role != Leader || n.log[n.commit].Term != n.term {
+		return 0
+	}
+	rounds := []uint64{n.round} // soi-même
+	for _, p := range n.peers {
+		rounds = append(rounds, n.acked[p])
+	}
+	slices.Sort(rounds)
+	return rounds[(len(rounds)-1)/2] // la majorité est à ce tour, ou plus loin
 }
 
 // Committed rend les entrées validées depuis le dernier appel, dans l'ordre : à appliquer aux données.
@@ -156,7 +207,9 @@ func (n *Node) Tick() []Message {
 
 // Step traite un message reçu et rend les messages à envoyer en réponse.
 func (n *Node) Step(m Message) []Message {
-	if n.err != nil {
+	// Le message vient du réseau : rien de ce qu'il contient n'est sûr. Un inconnu ne vote pas, et un numéro
+	// négatif ferait planter le nœud.
+	if n.err != nil || m.To != n.id || !slices.Contains(n.peers, m.From) || m.Index < 0 || m.Commit < 0 {
 		return nil
 	}
 	return n.persist(n.step(m))
@@ -166,6 +219,17 @@ func (n *Node) Step(m Message) []Message {
 func (n *Node) tick() []Message {
 	n.elapsed++
 	if n.role == Leader {
+		// Un chef que la majorité n'entend plus se retire : il ne peut plus rien valider, et les clients doivent
+		// chercher ailleurs au lieu d'attendre. Ce n'est pas une règle de sûreté, Confirmed s'en charge.
+		if n.since++; n.since >= n.timeout {
+			if !n.majority(len(n.heard) + 1) {
+				n.role, n.leader = Follower, nobody
+				n.resetTimer()
+				return nil
+			}
+			n.since = 0
+			clear(n.heard)
+		}
 		if n.elapsed < HeartbeatTicks {
 			return nil
 		}
@@ -219,26 +283,34 @@ func (n *Node) step(m Message) []Message {
 		}
 		n.role = Leader
 		n.elapsed = 0
-		n.next, n.match = map[int]int{}, map[int]int{}
+		n.leader = n.id
+		n.next, n.match, n.acked = map[int]int{}, map[int]int{}, map[int]uint64{}
+		n.heard, n.since = map[int]bool{}, 0
 		for _, p := range n.peers {
 			n.next[p] = n.last() + 1 // on parie que tous ont déjà tout ; sinon, leurs refus feront reculer
 		}
-		return n.replicate() // tout de suite, pour arrêter les autres candidats
+		// Une entrée vide, pour valider tout de suite les entrées des anciens mandats (voir advance).
+		n.log = append(n.log, Entry{Term: n.term})
+		return n.replicate() // sans attendre, pour arrêter les autres candidats
 
 	case Append:
-		reply := Message{Kind: AppendReply, From: n.id, To: m.From, Term: n.term}
+		reply := Message{Kind: AppendReply, From: n.id, To: m.From, Term: n.term, Round: m.Round}
 		if stale {
 			return []Message{reply} // un ancien chef qui revient : notre mandat, plus récent, le fera reculer
 		}
 		n.role = Follower // un candidat du même mandat a perdu : ce chef a été élu
+		n.leader = m.From
 		n.resetTimer()
 		reply.Index, reply.OK = n.accept(m)
 		return []Message{reply}
 
 	case AppendReply:
-		if stale || n.role != Leader {
-			return nil
+		if stale || n.role != Leader || m.Index > n.last() {
+			return nil // la dernière condition est impossible sans un message faux, et ferait planter appendTo
 		}
+		// Même un refus compte : il prouve que ce nœud n'a pas suivi un chef plus récent.
+		n.heard[m.From] = true
+		n.acked[m.From] = max(n.acked[m.From], m.Round)
 		if !m.OK {
 			// Son journal diffère du nôtre avant cette entrée : on réessaie plus tôt, sans jamais revenir
 			// sous match (le refus est peut-être un vieux message).
@@ -276,6 +348,11 @@ func (n *Node) accept(m Message) (index int, ok bool) {
 		if at <= n.last() && n.log[at].Term == e.Term {
 			continue // déjà là. Ne surtout pas couper ici : un vieux message effacerait la suite
 		}
+		if at <= n.commit {
+			// Raft l'interdit. Mieux vaut un nœud arrêté que des données différentes sans que personne le voie.
+			n.err = errors.New("le chef contredit une entrée déjà validée")
+			return 0, false
+		}
 		// Conflit, ou fin du journal : le chef a raison. Le « :at » du milieu force append à copier dans un
 		// nouveau tableau : l'ancien est peut-être encore dans des messages en route.
 		n.log = append(n.log[:at:at], m.Entries[i:]...)
@@ -293,7 +370,7 @@ func (n *Node) accept(m Message) (index int, ok bool) {
 // Piège (figure 8 de l'article) : une entrée d'un ANCIEN mandat ne se valide jamais en comptant ses
 // copies. Même présente sur la majorité, un autre nœud pourrait encore être élu et l'effacer. On attend
 // donc qu'une entrée de notre mandat soit copiée : elle valide alors les anciennes avec elle.
-// Conséquence : un nouveau chef ne valide rien avant sa première commande. La V2.3 en proposera une vide.
+// C'est pour ça qu'un nouveau chef commence par une entrée vide.
 func (n *Node) advance() {
 	for i := n.last(); i > n.commit && n.log[i].Term == n.term; i-- {
 		copies := 1 // la nôtre
@@ -319,6 +396,7 @@ func (n *Node) follow(term uint64) {
 	n.term = term
 	n.role = Follower
 	n.votedFor = nobody
+	n.leader = nobody
 }
 
 // resetTimer repart de zéro avec un nouveau délai.
@@ -336,10 +414,16 @@ func (n *Node) replicate() []Message {
 	return msgs
 }
 
-// appendTo prépare le message qui envoie au nœud p tout le journal à partir de next.
-// shortcut: tout part dans un seul message, à découper quand il y aura un vrai réseau (V2.3).
+// appendTo prépare le message qui envoie au nœud p la suite du journal à partir de next.
+// shortcut: tant qu'il n'a pas répondu, la même suite repart à chaque fois ; et un nœud très en retard rattrape
+// MaxEntries entrées par message, donc environ 3 000 par seconde au repos. À améliorer si ça se voit.
 func (n *Node) appendTo(p int) Message {
 	prev := n.next[p] - 1
-	return Message{Kind: Append, From: n.id, To: p, Term: n.term,
-		Index: prev, LogTerm: n.log[prev].Term, Entries: n.log[prev+1:], Commit: n.commit}
+	end, size := prev+1, 0
+	for end <= n.last() && end-prev <= n.batch && size < maxBytes {
+		size += len(n.log[end].Cmd)
+		end++
+	}
+	return Message{Kind: Append, From: n.id, To: p, Term: n.term, Index: prev, LogTerm: n.log[prev].Term,
+		Entries: n.log[prev+1 : end], Commit: n.commit, Round: n.round}
 }

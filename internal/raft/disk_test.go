@@ -92,11 +92,11 @@ func TestDisqueEnPanne(t *testing.T) {
 	n = New(1, []int{2, 3}, func() int { return 1 }, func(...[][]byte) error { return fault })
 	n.Tick()
 	n.Step(Message{Kind: VoteReply, From: 2, To: 1, Term: 1, OK: true})
-	if _, ok := n.Propose(strings.Repeat("x", resp.MaxBulk+1)); ok {
+	if _, _, _, ok := n.Propose(strings.Repeat("x", resp.MaxBulk+1)); ok {
 		t.Fatal("commande acceptée alors qu'elle serait impossible à relire")
 	}
 	fault = errors.New("disque plein")
-	if msgs, ok := n.Propose("x"); ok || msgs != nil {
+	if _, _, msgs, ok := n.Propose("x"); ok || msgs != nil {
 		t.Fatalf("commande acceptée sans disque : %v", msgs)
 	}
 }
