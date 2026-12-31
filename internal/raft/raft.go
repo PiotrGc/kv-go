@@ -228,9 +228,12 @@ func (n *Node) Step(m Message) []Message {
 	return n.persist(n.step(m))
 }
 
-// valid dit si un message reçu est possible.
+// valid dit si un message reçu est possible. Un numéro négatif ferait planter le nœud. Un numéro énorme ferait le
+// tour de l'entier à l'entrée suivante et, une fois sur le disque, empêcherait tout redémarrage : >>62 vaut 0
+// seulement entre 0 et 4 milliards de milliards.
 func (n *Node) valid(m Message) bool {
-	return m.To == n.id && slices.Contains(n.peers, m.From) && m.Index >= 0 && m.Commit >= 0
+	return m.To == n.id && slices.Contains(n.peers, m.From) &&
+		m.Index>>62 == 0 && m.Commit>>62 == 0 && m.Term>>62 == 0 && m.LogTerm <= m.Term
 }
 
 // tick fait le travail de Tick, en mémoire seulement.

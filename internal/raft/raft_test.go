@@ -582,6 +582,11 @@ func TestMessagesFaux(t *testing.T) {
 	n.Step(Message{Kind: VoteReply, From: 2, To: 1, Term: 1, OK: true})
 	n.Step(Message{Kind: AppendReply, From: 2, To: 1, Term: 1, Index: 99, OK: true})
 	n.Step(Message{Kind: Append, From: 2, To: 1, Term: 1, Index: -1})
+	n.Step(Message{Kind: Append, From: 2, To: 1, Term: 1<<64 - 1})
+	huge := Message{Kind: Snapshot, From: 2, To: 1, Term: 9, Index: 1<<63 - 1, LogTerm: 1}
+	if ok, _ := n.Install(huge, func(func([][]byte) bool) {}); ok {
+		t.Fatal("photo d'une entrée impossible installée")
+	}
 	n.Propose("x")
 	if n.Role() != Leader || len(n.Committed()) != 0 {
 		t.Fatal("un message faux a changé l'état du chef")

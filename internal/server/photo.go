@@ -53,7 +53,9 @@ func newPhotoStore() *store.Store {
 
 // restore recharge un morceau de photo : SET ou PEXPIREAT, ce que rend store.Snapshot, et rien d'autre.
 func restore(db *store.Store, args [][]byte) error {
-	if len(args) != 3 {
+	// La taille : une ligne du fichier plus grosse que ce que le parser accepte empêcherait tout redémarrage. Une
+	// écriture normale est déjà limitée à MaxBulk en tout (propose).
+	if len(args) != 3 || len(args[1])+len(args[2]) > resp.MaxBulk {
 		return errors.New("invalid snapshot command")
 	}
 	switch string(args[0]) {

@@ -138,3 +138,37 @@ func TestCommandeFausseHorsJournal(t *testing.T) {
 		t.Errorf("%q, attendu %q", buf.String(), want)
 	}
 }
+
+// TestPhotoFidele : des données rechargées d'une photo sont les mêmes, échéances comprises, et même les clés expirées
+// que personne n'a encore effacées. Une ligne qui n'est pas une donnée est refusée.
+func TestPhotoFidele(t *testing.T) {
+	from := store.New()
+	now := int64(5000)
+	from.Now = func() time.Time { return time.UnixMilli(now) }
+	from.Set("a", []byte("x\r\n\x00"))
+	from.SetOpt("expire", []byte("1"), store.SetOptions{ExpireAt: 6000})
+	from.SetOpt("tard", []byte("22"), store.SetOptions{ExpireAt: 9000})
+	now = 7000 // « expire » est morte, mais toujours en mémoire
+
+	loaded := newPhotoStore()
+	for args := range from.Snapshot(func() {}) {
+		if err := restore(loaded, args); err != nil {
+			t.Fatal(err)
+		}
+	}
+	to := store.New()
+	to.Now = from.Now
+	to.Take(loaded)
+	v, _ := to.Get("a")
+	if to.Len() != 3 || to.Used() != from.Used() || string(v) != "x\r\n\x00" || to.TTL("tard") != 2000 ||
+		to.TTL("expire") != store.TTLMissing || !reflect.DeepEqual(to.Overdue(), []string{"expire"}) {
+		t.Errorf("%d clés, %d octets, a = %q, TTL %d", to.Len(), to.Used(), v, to.TTL("tard"))
+	}
+
+	big := make([]byte, resp.MaxBulk)
+	for _, bad := range [][][]byte{args("DEL a"), args("SET a"), args("PEXPIREAT a x"), {[]byte("SET"), []byte("k"), big}} {
+		if restore(loaded, bad) == nil {
+			t.Errorf("%.30q accepté dans une photo", bad)
+		}
+	}
+}

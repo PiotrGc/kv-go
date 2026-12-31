@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -41,8 +42,8 @@ type cluster struct {
 	links [3][3]*link // links[i][j] : le passage que i prend pour joindre j
 }
 
-// newCluster lance trois nœuds. Chacun joint les autres à travers un link, qu'on peut couper.
-func newCluster(t *testing.T) *cluster {
+// newCluster lance les count premiers nœuds sur trois. Chacun joint les autres à travers un link, qu'on peut couper.
+func newCluster(t *testing.T, count int) *cluster {
 	c := &cluster{t: t, dir: t.TempDir()}
 	for i := range c.addrs {
 		ln, err := net.Listen("tcp", "127.0.0.1:0") // un port libre, rendu tout de suite pour kv-go
@@ -74,7 +75,7 @@ func newCluster(t *testing.T) *cluster {
 			}
 		}
 	})
-	for i := range 3 {
+	for i := range count {
 		c.start(i)
 	}
 	return c
@@ -254,6 +255,13 @@ type link struct {
 	mu    sync.Mutex
 	down  bool
 	conns map[net.Conn]bool
+	bytes atomic.Int64 // passés vers target
+}
+
+// Write compte les octets qui passent.
+func (l *link) Write(p []byte) (int, error) {
+	l.bytes.Add(int64(len(p)))
+	return len(p), nil
 }
 
 func newLink(t *testing.T, target string) *link {
@@ -281,13 +289,16 @@ func newLink(t *testing.T, target string) *link {
 			}
 			l.conns[in], l.conns[out] = true, true
 			l.mu.Unlock()
-			for _, way := range [][2]net.Conn{{in, out}, {out, in}} {
-				go func() {
-					io.Copy(way[0], way[1])
-					way[0].Close()
-					way[1].Close()
-				}()
-			}
+			go func() {
+				io.Copy(in, out)
+				in.Close()
+				out.Close()
+			}()
+			go func() {
+				io.Copy(io.MultiWriter(out, l), in)
+				in.Close()
+				out.Close()
+			}()
 		}
 	}()
 	return l
@@ -319,7 +330,7 @@ func (c *cluster) isolate(i int, down bool) {
 // TestClusterTue : quatre clients écrivent sans arrêt pendant qu'on tue le chef, puis un suiveur, plusieurs fois.
 // Aucune écriture confirmée n'est perdue, même quand on finit par tuer les trois nœuds à la fois.
 func TestClusterTue(t *testing.T) {
-	c := newCluster(t)
+	c := newCluster(t, 3)
 
 	// D'abord l'expiration : une clé que personne ne relit disparaît des trois nœuds.
 	c.must("+OK", "SET", "courte", "x", "PX", "100")
@@ -440,7 +451,7 @@ func TestClusterTue(t *testing.T) {
 // TestClusterGele : le chef est gelé, un autre est élu et change une valeur. Réveillé, l'ancien se croit encore
 // chef : il ne doit jamais donner l'ancienne valeur, même à une demande déjà arrivée dans sa socket.
 func TestClusterGele(t *testing.T) {
-	c := newCluster(t)
+	c := newCluster(t, 3)
 	for n := range 4 {
 		c.must("+OK", "SET", "k", fmt.Sprint("vieille", n))
 		old := c.leader(-1)
@@ -468,7 +479,7 @@ func TestClusterGele(t *testing.T) {
 // TestClusterIsole : le réseau du chef est coupé, mais les clients le joignent encore. Il ne confirme plus rien et
 // ne donne plus de vieille valeur. Rebranché, il oublie l'écriture jamais confirmée et rattrape les autres.
 func TestClusterIsole(t *testing.T) {
-	c := newCluster(t)
+	c := newCluster(t, 3)
 	c.must("+OK", "SET", "k", "vieille")
 	old := c.leader(-1)
 	c.isolate(old, true)
@@ -488,6 +499,155 @@ func TestClusterIsole(t *testing.T) {
 	c.isolate(old, false)
 	c.same()
 	c.must("neuve", "GET", "k")
+}
+
+// blobSize et blobs : 40 Mio de données. Assez pour que l'envoi d'une photo dure, et plus que ce que le chef garde de son
+// journal en mémoire (16 Mio).
+const (
+	blobSize = 512 << 10
+	blobs    = 80
+)
+
+// waitFor attend que cond soit vraie, en regardant très souvent : elle sert à couper un nœud au bon moment.
+func (c *cluster) waitFor(what string, cond func() bool) {
+	c.t.Helper()
+	for end := time.Now().Add(30 * time.Second); !cond(); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			c.t.Fatalf("toujours pas : %s", what)
+		}
+	}
+}
+
+// TestClusterPhoto : le journal raccourci (V2.4). Un nœud neuf, puis des nœuds trop en retard, reçoivent une photo des
+// données, et on tue le receveur ou le chef à chaque étape. Tout ce qui a été confirmé doit rester.
+func TestClusterPhoto(t *testing.T) {
+	c := newCluster(t, 2) // le troisième n'a jamais existé
+	blob := func(n int) string { return strings.Repeat(string(rune('a'+n%26)), blobSize) }
+	want, n := map[string]string{}, 0
+	fill := func(count int) {
+		t.Helper()
+		cl, err := c.dial(c.leader(-1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cl.Close()
+		for range count {
+			key := fmt.Sprint("blob:", n%blobs)
+			if got, err := cl.do("SET", key, blob(n)); got != "+OK" {
+				t.Fatalf("SET %s : %q, %v", key, got, err)
+			}
+			want[key] = blob(n)
+			n++
+		}
+	}
+	verify := func(when string) {
+		t.Helper()
+		cl, err := c.dial(c.leader(-1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cl.Close()
+		for key, v := range want {
+			if got, err := cl.do("GET", key); err != nil || got != v {
+				t.Fatalf("%s : %s a %d octets et commence par %.10q, %v ; attendu %.10q", when, key, len(got), got, err, v)
+			}
+		}
+	}
+	size := func(i int, suffix string) int64 {
+		fi, err := os.Stat(filepath.Join(c.dir, fmt.Sprintf("raft-%d.aof%s", i+1, suffix)))
+		if err != nil {
+			return 0
+		}
+		return fi.Size()
+	}
+	logged := func(i int, line string) int {
+		logs, _ := os.ReadFile(c.logPath(i))
+		return strings.Count(string(logs), line)
+	}
+	received := func(i int) int { return logged(i, "données reçues") } // combien de photos le nœud i a installées
+
+	// sync attend que les trois nœuds aient tout appliqué. Remplacer un blob par un autre ne change pas la mémoire
+	// utilisée, que compare same : il faut une clé de plus.
+	sync := func() {
+		t.Helper()
+		key := fmt.Sprint("marque:", len(want))
+		c.must("+OK", "SET", key, "x")
+		want[key] = "x"
+		c.same()
+	}
+
+	fill(blobs)
+	c.start(2)
+	sync()
+	if received(2) != 1 {
+		t.Fatalf("le nœud neuf a installé %d photos, 1 attendue", received(2))
+	}
+
+	for _, step := range []string{"pendant l'envoi, receveur", "pendant l'envoi, chef", "pendant l'écriture, receveur",
+		"pendant l'écriture, chef", "juste après, receveur", "juste après, les trois"} {
+		chief := c.leader(-1)
+		late := (chief + 1) % 3
+		c.kill(late)
+		fill(blobs/2 + 5)
+		sent, disk, photos := c.links[chief][late].bytes.Load(), size(late, ""), received(late)
+		c.start(late)
+		when, who, _ := strings.Cut(step, ", ")
+		c.waitFor(step, func() bool {
+			switch when {
+			case "pendant l'envoi":
+				return c.links[chief][late].bytes.Load() > sent+blobs/4*blobSize
+			case "pendant l'écriture":
+				return size(late, "") > disk+2*blobSize
+			}
+			return received(late) > photos
+		})
+		if when != "juste après" && received(late) != photos {
+			t.Logf("%s : trop tard, la photo était déjà installée", step)
+		}
+		for i := range 3 {
+			if who == "les trois" || who == "chef" && i == chief || who == "receveur" && i == late {
+				c.kill(i)
+			}
+		}
+		key := "après " + step
+		if who != "les trois" {
+			c.must("+OK", "SET", key, "x") // le cluster continue
+			want[key] = "x"
+		}
+		for i := range 3 {
+			if c.procs[i] == nil {
+				c.start(i)
+			}
+		}
+		sync()
+		verify(step)
+	}
+
+	// La réécriture du fichier, sur chaque nœud, coupée pendant qu'elle s'écrit, puis menée au bout.
+	for i := range 3 {
+		if got, err := c.ask(i, "BGREWRITEAOF"); !strings.HasPrefix(got, "+Background") {
+			t.Fatalf("BGREWRITEAOF : %q, %v", got, err)
+		}
+		c.waitFor("la réécriture commence", func() bool { return size(i, ".rewrite") > 0 })
+		c.kill(i)
+		if size(i, ".rewrite") == 0 {
+			t.Logf("nœud %d : trop tard, la réécriture était finie", i+1)
+		}
+		c.start(i)
+		sync()
+		before := logged(i, "journal réécrit")
+		c.ask(i, "BGREWRITEAOF") // une autre tourne peut-être déjà : elle convient aussi
+		c.waitFor("la réécriture finit", func() bool { return logged(i, "journal réécrit") > before })
+		if got := size(i, ""); got > (blobs+1)*blobSize {
+			t.Fatalf("nœud %d : %d octets après la réécriture", i+1, got)
+		}
+		c.kill(i)
+		c.start(i)
+		sync()
+	}
+	verify("après les réécritures")
+	c.kill(c.leader(-1)) // un autre nœud, qui a reçu une photo, donne les mêmes données
+	verify("avec un autre chef")
 }
 
 // TestClusterConfig : une configuration dangereuse est refusée au démarrage.
