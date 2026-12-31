@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/PiotrGc/kv-go/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/PiotrGc/kv-go/actions/workflows/ci.yml)
 
-Un serveur clé-valeur en Go qui parle le protocole de Redis (RESP) : `redis-cli` et `redis-benchmark` s'y branchent comme sur un vrai Redis. Il gère l'expiration des clés, une limite de mémoire et un journal AOF, sans aucune dépendance.
+Un serveur clé-valeur en Go qui parle le protocole de Redis (RESP) : `redis-cli` et `redis-benchmark` s'y branchent comme sur un vrai Redis. Il gère l'expiration des clés, une limite de mémoire et un journal AOF, sans aucune dépendance. Depuis la v2.0, trois kv-go peuvent aussi former un [cluster](#en-cluster-expérimental) : si l'un tombe, rien de ce qui a été confirmé n'est perdu. Il est éteint par défaut.
 
 ![Démo : SET, TTL et INCR avec redis-cli, redémarrage avec rejeu du journal, puis redis-benchmark](docs/demo.gif)
 
@@ -63,12 +63,14 @@ L'image part de `scratch` : elle ne contient que le binaire et le dossier du jou
 
 ```sh
 docker run -d -p 127.0.0.1:6380:6380 --read-only --cap-drop ALL --security-opt no-new-privileges \
-  -v kv-go-data:/data ghcr.io/piotrgc/kv-go:v1.8
+  -v kv-go-data:/data ghcr.io/piotrgc/kv-go:v2.0
 ```
 
 Le journal vit dans le volume `kv-go-data` : il survit à la suppression du conteneur. **Publier le port sur `127.0.0.1` seulement** : par défaut, kv-go n'a pas de mot de passe, et rien n'est chiffré. Pour en mettre un, monter un fichier et ajouter `-password-file` : le compte 65534 doit pouvoir le lire. `scripts/test-image.sh` vérifie tout ça sur une image construite, y compris l'arrêt propre et le rejeu dans un conteneur neuf.
 
 ### En cluster (expérimental)
+
+**Éteint par défaut.** Sans `-cluster-nodes`, la v2.0 se comporte comme la v1.8 : mêmes réponses, même journal, que chaque version relit dans les deux sens.
 
 Trois kv-go gardent les mêmes données avec l'algorithme [Raft](https://raft.github.io/raft.pdf), écrit à la main dans `internal/raft`. Si un des trois tombe, les deux autres continuent, sans perdre une écriture confirmée.
 
@@ -82,14 +84,29 @@ export REDISCLI_AUTH=$(cat mdp)
 redis-cli -c -p 6381 SET salut monde                 # -c : suivre tout seul la réponse MOVED vers le chef
 ```
 
+La démo « je tue le chef » : `bash scripts/demo-cluster.sh ./kv-go` écrit 300 clés, fait un `kill -9` sur le chef au milieu, puis relit tout.
+
+```
+Trois nœuds, le chef est le n° 2.
+Clé 150 : kill -9 sur le chef, le n° 2.
+Le n° 1 a pris sa place, première écriture 556 ms après.
+300 écritures confirmées, 0 perdue(s).
+Le n° 2 revient. Il rattrape les autres, puis on tue le chef actuel…
+… et il reste 300 clés.
+```
+
 - **Une écriture** répond `OK` quand deux nœuds l'ont sur leur disque (`fsync` compris). **Une lecture** attend que la majorité confirme que le chef l'est toujours : jamais de vieille valeur.
 - **Les réponses en plus :** `MOVED 0 hôte:port` (le chef est là-bas), `CLUSTERDOWN` ou `TRYAGAIN` (rien n'a été fait, réessayer), et `ERR no majority confirmed this write in time` (**on ne sait pas** : l'écriture peut encore passer, donc un `INCR` renvoyé peut compter deux fois).
 - **Vitesse** mesurée sur un seul PC, avec un `fsync` à 3 ms : 144 `SET`/s avec un client, 2 114/s avec 50 (les écritures en attente partagent un `fsync`), et 33 000 `GET`/s avec 50.
+- **Le journal se raccourcit.** Chaque nœud réécrit son fichier à partir de 64 Mio, comme l'AOF, et ne garde en mémoire que les 16 derniers Mio de commandes. Un nœud neuf, ou éteint trop longtemps, reçoit toutes les données d'un coup. Mesuré : 1,2 Gio écrits en 4 minutes sur 20 Mio de données, et chaque nœud reste sous 100 Mio de mémoire et 84 Mio de disque.
 - **Limites :**
-  - Le journal ne raccourcit jamais. Il est **aussi en mémoire**, hors de `maxmemory` : pour essayer, pas pour durer.
+  - **Un seul mot de passe** pour les clients et les nœuds. Qui l'a peut se faire passer pour un nœud, fausser les données ou bloquer le cluster : à ne donner qu'à des programmes de confiance.
+  - **Pas de TLS** : rien n'est chiffré entre les nœuds. Une seule machine, ou un réseau privé.
+  - **Trois nœuds fixes** (ou cinq) : la liste ne change pas en marche.
   - Le fichier `raft-<n>.aof` contient les votes du nœud. L'effacer ou le copier peut faire perdre des écritures.
   - Les données d'un `appendonly.aof` existant ne sont pas reprises, et l'éviction `allkeys-lru` est refusée.
-  - Les nœuds se parlent sur le port normal, sans chiffrement, avec le même mot de passe que les clients. Qui a ce mot de passe peut se faire passer pour un nœud et fausser le cluster.
+  - Un nœud qui reçoit toutes les données en a deux copies en mémoire pendant ce temps. Un nœud isolé qui revient force une élection : le cluster s'arrête environ une seconde.
+  - Trois nœuds sur le même PC tombent avec lui.
 
 ## Commandes
 
@@ -124,7 +141,7 @@ Avec `-metrics-addr`, un second port sert `/metrics` au format texte de Promethe
 Aucune donnée du client n'entre dans une étiquette : ni clé, ni valeur, ni IP. Une commande inconnue compte dans `command="unknown"`, sans son nom : sinon, un client pourrait créer autant de séries qu'il le veut et faire tomber Prometheus. Les commandes rejouées depuis le journal au démarrage ne sont pas comptées : ce ne sont pas des commandes de clients.
 
 ```sh
-docker run … ghcr.io/piotrgc/kv-go:v1.8 -bind 0.0.0.0 -appendfilename /data/appendonly.aof -metrics-addr :9121
+docker run … ghcr.io/piotrgc/kv-go:v2.0 -bind 0.0.0.0 -appendfilename /data/appendonly.aof -metrics-addr :9121
 ```
 
 ## Architecture
@@ -250,7 +267,7 @@ Plus de 215 tests, qui couvrent :
 - la réécriture du journal, coupée à chaque étape et pendant que 20 clients écrivent ;
 - une vraie panne d'écriture du journal, provoquée par une limite de taille de fichier du noyau (Linux) ;
 - 5000 scénarios de cluster au hasard et rejouables (messages perdus, retardés, doublés, nœuds coupés ou redémarrés, écritures coupées), avec les règles de sûreté de Raft vérifiées après chaque action ;
-- trois vrais kv-go tués, gelés ou isolés pendant que des clients écrivent (Linux) ;
+- trois vrais kv-go tués, gelés ou isolés pendant que des clients écrivent, et tués à chaque étape de l'envoi et de la réécriture des données (Linux) ;
 - trois cibles de fuzzing.
 
 Chaque règle importante a été vérifiée **par mutation** (on casse le code exprès, et un test doit échouer) : plus de 180 mutations, toutes détectées. Chaque version a aussi été testée à la main avec le vrai `redis-cli`.
@@ -271,4 +288,4 @@ Chaque règle importante a été vérifiée **par mutation** (on casse le code e
 - **V1.6** : une petite valeur n'occupe plus 1 Kio, et `maxmemory` compte à peu près la mémoire réelle
 - **V1.7** : éviction LRU au choix (`-maxmemory-policy allkeys-lru`), pour servir de cache
 - **V1.8** : mot de passe au choix (`-password-file`, commande `AUTH`), et petites limites pour un client inconnu
-- **V2.0 à V2.3 (branche, expérimental)** : cluster de trois nœuds avec Raft (`-cluster-nodes`)
+- **V2.0** : cluster de trois nœuds avec Raft (`-cluster-nodes`, expérimental, éteint par défaut) : élection, copie du journal, état sur disque, lectures sûres, journal qui se raccourcit
