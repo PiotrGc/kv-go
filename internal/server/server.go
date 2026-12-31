@@ -186,7 +186,13 @@ func (s *Server) handleConn(conn net.Conn) {
 		case !authenticated:
 			resp.WriteError(bw, errNoAuth)
 		case s.Cluster != nil:
-			s.Cluster.execute(bw, args)
+			if m := s.Cluster.execute(bw, args); m != nil {
+				if err := s.receivePhoto(conn, br, bw, m); err != nil {
+					resp.WriteError(bw, "ERR "+err.Error())
+				}
+				bw.Flush()
+				return
+			}
 		default:
 			execute(s.DB, bw, args)
 		}

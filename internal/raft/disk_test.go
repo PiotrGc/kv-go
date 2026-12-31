@@ -16,7 +16,7 @@ import (
 // open ouvre le nœud 2 d'un cluster de 3, et ferme son fichier à la fin du test.
 func open(t *testing.T, path string) *Node {
 	t.Helper()
-	n, journal, err := Open(path, 2, []int{1, 3}, func() int { return 10 })
+	n, _, journal, err := Open(path, 2, []int{1, 3}, func() int { return 10 })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func TestFichierAbime(t *testing.T) {
 	if err := os.WriteFile(path, bytes.Replace(data, []byte("100"), []byte("900"), 1), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := Open(path, 2, []int{1, 3}, func() int { return 10 }); err == nil {
+	if _, _, _, err := Open(path, 2, []int{1, 3}, func() int { return 10 }); err == nil {
 		t.Fatal("un fichier abîmé a été accepté")
 	}
 }
@@ -114,5 +114,72 @@ func TestEntreeTropGrosse(t *testing.T) {
 	}
 	if n = open(t, path); !slices.Equal(n.log, []Entry{{}, a}) {
 		t.Fatalf("%d entrées relues, 1 attendue", n.last())
+	}
+}
+
+// TestPhotoCoupee : le nœud tombe pendant qu'il écrit une photo reçue. Il repart sans elle, avec ce qu'il avait, et
+// peut en recevoir une autre à la suite du même fichier.
+func TestPhotoCoupee(t *testing.T) {
+	data := func(yield func([][]byte) bool) {
+		_ = yield([][]byte{[]byte("SET"), []byte("k"), []byte("1")}) && yield([][]byte{[]byte("SET"), []byte("l"), []byte("2")})
+	}
+	path := filepath.Join(t.TempDir(), "raft")
+	n := open(t, path)
+	a := Entry{1, "a"}
+	n.Step(Message{Kind: Append, From: 1, To: 2, Term: 1, Entries: []Entry{a}})
+	m := Message{Kind: Snapshot, From: 1, To: 2, Term: 2, Index: 9, LogTerm: 2}
+	full := slices.Collect(snapLines(m.Index, m.LogTerm, data))
+	n.save(full[:len(full)-1]...) // tout, sauf DONE
+
+	n = open(t, path)
+	if n.Applied() != 0 || !slices.Equal(n.log, []Entry{{}, a}) {
+		t.Fatalf("après une photo coupée : entrée %d, journal %v", n.Applied(), n.log)
+	}
+	if ok, got := n.Install(m, data); !ok || !got[0].OK || got[0].Index != 9 {
+		t.Fatalf("photo refusée : %v, %v", ok, got)
+	}
+	n.Step(Message{Kind: Append, From: 1, To: 2, Term: 2, Index: 9, LogTerm: 2, Entries: []Entry{{2, "dix"}}})
+
+	n, state, journal, err := Open(path, 2, []int{1, 3}, func() int { return 10 })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	if n.Applied() != 9 || n.last() != 10 || n.term != 2 || len(state) != 2 || string(state[1][2]) != "2" {
+		t.Fatalf("relu : entrée %d, dernière %d, mandat %d, données %q", n.Applied(), n.last(), n.term, state)
+	}
+}
+
+// TestPhotoRegles : ce qu'une photo ne doit pas faire perdre, et celles qu'il faut refuser.
+func TestPhotoRegles(t *testing.T) {
+	data := func(func([][]byte) bool) {}
+	a := Entry{1, "a"}
+	node := func(save func(...[][]byte) error) *Node {
+		n := New(2, []int{1, 3}, func() int { return 10 }, save)
+		n.Step(Message{Kind: Append, From: 1, To: 2, Term: 1, Entries: []Entry{a, a, a}})
+		return n
+	}
+
+	// Les entrées qui suivent la photo ont été promises au chef : elles restent.
+	n := node(noDisk)
+	if ok, _ := n.Install(Message{Kind: Snapshot, From: 1, To: 2, Term: 1, Index: 2, LogTerm: 1}, data); !ok || n.last() != 3 || n.at(3) != a {
+		t.Fatalf("installée %v, dernière entrée %d, 3 attendue", ok, n.last())
+	}
+
+	// Un ancien chef apprend qu'il est dépassé, et sa photo ne sert pas.
+	n = node(noDisk)
+	n.Step(Message{Kind: VoteRequest, From: 3, To: 2, Term: 5, Index: 3, LogTerm: 1})
+	ok, got := n.Install(Message{Kind: Snapshot, From: 1, To: 2, Term: 1, Index: 2, LogTerm: 1}, data)
+	if ok || len(got) != 1 || got[0].OK || got[0].Term != 5 || n.Leader() != 0 {
+		t.Fatalf("photo d'un ancien chef : installée %v, réponse %v", ok, got)
+	}
+
+	// Le disque rate : rien n'est promis, et le nœud s'arrête.
+	var fault error
+	n = node(func(...[][]byte) error { return fault })
+	fault = errors.New("disque plein")
+	ok, got = n.Install(Message{Kind: Snapshot, From: 1, To: 2, Term: 1, Index: 9, LogTerm: 1}, data)
+	if ok || got != nil || n.Err() != fault || n.Applied() != 0 {
+		t.Fatalf("disque en panne : installée %v, réponse %v, erreur %v", ok, got, n.Err())
 	}
 }

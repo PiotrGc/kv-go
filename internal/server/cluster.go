@@ -25,8 +25,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/PiotrGc/kv-go/internal/aof"
 	"github.com/PiotrGc/kv-go/internal/raft"
 	"github.com/PiotrGc/kv-go/internal/resp"
 	"github.com/PiotrGc/kv-go/internal/store"
@@ -34,7 +36,7 @@ import (
 
 const (
 	// clusterTick : l'unité de temps de Raft. Un battement part toutes les 150 ms (raft.HeartbeatTicks), et une
-	// élection commence après 500 à 1000 ms sans chef (ElectionTimeout) : bien plus qu'un fsync lent.
+	// élection commence après 500 à 1000 ms sans chef (electionTimeout) : bien plus qu'un fsync lent.
 	clusterTick = 50 * time.Millisecond
 	// clusterWait : au-delà, le client reçoit une erreur. Moins que le délai d'arrêt de cmd/kv-go (5 s).
 	clusterWait = 3 * time.Second
@@ -43,8 +45,8 @@ const (
 	purge      = "PURGE" // le nom interne de cette entrée : absent de la table, donc impossible pour un client
 )
 
-// ElectionTimeout rend un délai d'élection au hasard, en ticks. À donner à raft.Open.
-func ElectionTimeout() int { return 10 + rnd(10) }
+// electionTimeout rend un délai d'élection au hasard, en ticks.
+func electionTimeout() int { return 10 + rnd(10) }
 
 // Cluster relie un nœud Raft aux données et aux autres nœuds.
 type Cluster struct {
@@ -52,22 +54,28 @@ type Cluster struct {
 	addrs    []string // l'adresse de chaque nœud, le n° 1 en premier : elle sert aux clients et aux autres nœuds
 	password string
 	db       *store.Store
+	journal  *aof.AOF
 	limit    int64 // le -maxmemory de CE nœud : il sert quand ce nœud est chef
 
-	in       chan raft.Message         // reçus des autres nœuds
-	out      map[int]chan raft.Message // à envoyer, un channel par nœud
-	requests chan *request             // des clients
-	stop     chan struct{}             // fermé par Close
-	done     chan struct{}             // fermé quand run est finie
-	err      error                     // pourquoi run s'est arrêtée ; à lire après done
+	in        chan raft.Message         // reçus des autres nœuds
+	out       map[int]chan raft.Message // à envoyer, un channel par nœud
+	requests  chan *request             // des clients
+	photos    chan photoRequest         // du journal, quand il se réécrit
+	installs  chan *install             // des photos reçues d'un chef
+	sent      chan struct{}             // l'envoi d'une photo est fini
+	stop      chan struct{}             // fermé par Close
+	done      chan struct{}             // fermé quand run est finie
+	receiving sync.Mutex                // une seule photo reçue à la fois
+	err       error                     // pourquoi run s'est arrêtée ; à lire après done
 
 	// Seulement pour la goroutine run.
-	node   *raft.Node
-	now    int64            // l'heure que voient les commandes (UnixMilli)
-	index  int              // la dernière entrée exécutée
-	writes map[int]*request // les écritures en attente, par numéro d'entrée
-	reads  []*request       // les lectures en attente de confirmation
-	ticks  int
+	node    *raft.Node
+	sending bool             // une photo part vers un autre nœud
+	now     int64            // l'heure que voient les commandes (UnixMilli)
+	index   int              // la dernière entrée exécutée
+	writes  map[int]*request // les écritures en attente, par numéro d'entrée
+	reads   []*request       // les lectures en attente de confirmation
+	ticks   int
 }
 
 // request : une commande d'un client, et le channel où il attend sa réponse.
@@ -80,27 +88,52 @@ type request struct {
 	round    uint64 // lecture : le tour à attendre (raft.Confirmed)
 }
 
-// NewCluster fait démarrer le nœud id. À appeler avant Serve. db doit être vide, node vient d'être ouvert : les
-// données se reconstruisent à partir de son journal, dès qu'un chef dit jusqu'où il est validé.
-func NewCluster(db *store.Store, node *raft.Node, id int, addrs []string, password string) *Cluster {
-	c := &Cluster{id: id, addrs: addrs, password: password, db: db, limit: db.Limit(), node: node,
+// NewCluster ouvre le fichier path et fait démarrer le nœud id. À appeler avant Serve. db doit être vide : les données
+// se reconstruisent à partir de la photo du fichier, puis de son journal dès qu'un chef dit jusqu'où il est validé.
+func NewCluster(db *store.Store, path string, id int, addrs []string, password string) (*Cluster, error) {
+	c := &Cluster{id: id, addrs: addrs, password: password, db: db, limit: db.Limit(),
 		in: make(chan raft.Message, 256), out: map[int]chan raft.Message{}, requests: make(chan *request),
+		photos: make(chan photoRequest), installs: make(chan *install), sent: make(chan struct{}, 1),
 		stop: make(chan struct{}), done: make(chan struct{}), writes: map[int]*request{}}
-	db.Now = func() time.Time { return time.UnixMilli(c.now) }
-	for i, addr := range addrs {
+	var peers []int
+	for i := range addrs {
 		if i+1 != id {
-			c.out[i+1] = make(chan raft.Message, 64)
-			go c.sendTo(i+1, addr, c.out[i+1])
+			peers = append(peers, i+1)
 		}
 	}
+	var state [][][]byte
+	var err error
+	if c.node, state, c.journal, err = raft.Open(path, id, peers, electionTimeout); err != nil {
+		return nil, err
+	}
+	loaded := newPhotoStore()
+	for _, args := range state {
+		if err := restore(loaded, args); err != nil {
+			return nil, errors.Join(fmt.Errorf("photo de %s : %w", path, err), c.journal.Close())
+		}
+	}
+	db.Take(loaded)
+	c.index = c.node.Applied()
+	db.Now = func() time.Time { return time.UnixMilli(c.now) }
+	// La réécriture du paquet aof, la même que sans cluster : automatique à partir de 64 Mio, ou par BGREWRITEAOF.
+	c.journal.Snapshot, db.OnRewrite = c.photo, c.journal.Rewrite
+
+	for _, p := range peers {
+		c.out[p] = make(chan raft.Message, 64)
+		go c.sendTo(p, addrs[p-1], c.out[p])
+	}
 	go c.run()
-	return c
+	return c, nil
 }
 
-// Close arrête le nœud. À appeler après Shutdown : les dernières commandes ont encore besoin de lui.
-func (c *Cluster) Close() {
+// Journal rend le fichier du nœud, pour ses métriques.
+func (c *Cluster) Journal() *aof.AOF { return c.journal }
+
+// Close arrête le nœud et ferme son fichier. À appeler après Shutdown : les dernières commandes ont besoin de lui.
+func (c *Cluster) Close() error {
 	close(c.stop)
 	<-c.done
+	return c.journal.Close()
 }
 
 // Done est fermé quand le nœud s'est arrêté, et Err dit alors pourquoi (nil après Close). Un disque en panne
@@ -110,34 +143,38 @@ func (c *Cluster) Done() <-chan struct{} { return c.done }
 // Err : voir Done.
 func (c *Cluster) Err() error { return c.err }
 
-// execute traite la commande d'un client et écrit la réponse dans w. Elle remplace la fonction execute.
-func (c *Cluster) execute(w *bufio.Writer, args [][]byte) {
+// execute traite la commande d'un client et écrit la réponse dans w. Elle remplace la fonction execute. Si elle rend
+// un message, un chef commence à envoyer une photo : la suite de la connexion est pour receivePhoto.
+func (c *Cluster) execute(w *bufio.Writer, args [][]byte) (photo *raft.Message) {
 	name := strings.ToUpper(string(args[0]))
 	if name == raftCommand { // un message d'un autre nœud : pas de réponse, Raft renvoie ses propres messages
 		m, err := decodeMessage(args)
 		if err != nil {
 			resp.WriteError(w, "ERR "+err.Error())
-			return
+			return nil
+		}
+		if m.Kind == raft.Snapshot {
+			return &m
 		}
 		select {
 		case c.in <- m:
 		case <-c.done:
 		}
-		return
+		return nil
 	}
 	cmd := commands[name]
 	if cmd.mode == local || !cmd.accepts(len(args)) {
 		// PING, INFO… et les commandes inconnues ou mal formées : elles rendent leur erreur sans toucher aux
 		// données, donc sans remplir le journal.
 		execute(c.db, w, args)
-		return
+		return nil
 	}
 	r := &request{args: args, write: cmd.mode == write, reply: make(chan []byte, 1), deadline: time.Now().Add(clusterWait)}
 	select {
 	case c.requests <- r:
 	case <-c.done:
 		resp.WriteError(w, errDown)
-		return
+		return nil
 	}
 	select {
 	case b := <-r.reply:
@@ -145,6 +182,7 @@ func (c *Cluster) execute(w *bufio.Writer, args [][]byte) {
 	case <-c.done:
 		resp.WriteError(w, errUnknown)
 	}
+	return nil
 }
 
 // Les réponses propres au cluster. « CLUSTERDOWN » et « MOVED » sont les préfixes de Redis Cluster : les clients
@@ -170,6 +208,14 @@ func (c *Cluster) run() {
 			msgs = c.tick()
 		case m := <-c.in:
 			msgs = c.node.Step(m)
+		case p := <-c.photos:
+			p.begin()
+			p.reply <- c.node.Photo(c.db.Snapshot(func() {}))
+		case i := <-c.installs:
+			msgs = c.install(i)
+		case <-c.sent:
+			c.sending = false
+			c.node.Hold(false)
 		case r := <-c.requests:
 			// Prendre aussi les commandes déjà arrivées : toutes partagent un seul fsync et un seul message. Pendant
 			// ce fsync, d'autres arrivent et forment le lot suivant.
@@ -189,6 +235,10 @@ func (c *Cluster) run() {
 			return // sans envoyer ni répondre : rien n'est promis
 		}
 		for _, m := range msgs {
+			if m.Kind == raft.Snapshot {
+				c.sendPhoto(m)
+				continue
+			}
 			select {
 			case c.out[m.To] <- m:
 			default: // ce nœud ne suit pas : message perdu, Raft le renverra

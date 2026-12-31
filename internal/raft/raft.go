@@ -41,6 +41,7 @@ const (
 	VoteReply               // la réponse : oui ou non (OK)
 	Append                  // « je suis le chef, voici la suite du journal » ; sans entrée, un simple battement
 	AppendReply             // « copié », ou « il me manque ce qui précède », ou « ton mandat est dépassé »
+	Snapshot                // « tu es trop en retard, voici toutes mes données jusqu'à Index » (snapshot.go)
 )
 
 // Entry : une ligne du journal. Cmd est une string et pas un []byte : elle ne peut pas être modifiée,
@@ -62,7 +63,7 @@ type Message struct {
 	//   - AppendReply : si OK, la dernière dont on est sûr qu'elle est comme chez le chef ; sinon, la
 	//     dernière qu'il vaut la peine d'essayer.
 	Index   int
-	LogTerm uint64  // VoteRequest et Append : le mandat de l'entrée Index
+	LogTerm uint64  // VoteRequest, Append et Snapshot : le mandat de l'entrée Index
 	Entries []Entry // Append : les entrées à copier
 	Commit  int     // Append : jusqu'où le chef a validé
 	OK      bool    // réponses : vote accordé, ou entrées copiées
@@ -93,7 +94,15 @@ type Node struct {
 	term     uint64 // le mandat le plus récent que ce nœud connaît : il ne recule jamais
 	votedFor int    // pour qui il a voté dans ce mandat
 
-	log []Entry // log[0] est une fausse entrée vide : les vraies commencent à 1, comme dans l'article
+	// Le journal depuis l'entrée base+1. Les précédentes sont déjà dans les données, et oubliées (V2.4) : log[0] ne
+	// garde que le mandat de l'entrée base. Au début, base = 0, et les vraies entrées commencent à 1, comme dans
+	// l'article. Toujours passer par at et last : un numéro d'entrée n'est pas un indice de log.
+	log  []Entry
+	base int
+	keep int  // octets d'entrées déjà appliquées à garder en mémoire, pour les nœuds un peu en retard
+	kept int  // octets gardés en ce moment
+	hold bool // un envoi de photo est en cours (voir Hold)
+
 	// Ce qui est déjà sur le disque, pour n'écrire que la différence.
 	save      func(cmds ...[][]byte) error // écrit et attend le disque : aof.Append avec la politique Always
 	savedTerm uint64
@@ -129,7 +138,7 @@ type Node struct {
 // save doit écrire toutes les commandes, dans l'ordre, et ne rendre nil que si elles sont sur le disque.
 // Pour un vrai fichier, et pour retrouver l'état d'avant un redémarrage : Open.
 func New(id int, peers []int, nextTimeout func() int, save func(cmds ...[][]byte) error) *Node {
-	return &Node{id: id, peers: peers, save: save, log: make([]Entry, 1), batch: MaxEntries, nextTimeout: nextTimeout, timeout: nextTimeout()}
+	return &Node{id: id, peers: peers, save: save, log: make([]Entry, 1), keep: keepBytes, batch: MaxEntries, nextTimeout: nextTimeout, timeout: nextTimeout()}
 }
 
 // Role rend le rôle actuel du nœud.
@@ -146,7 +155,10 @@ func (n *Node) Leader() int { return n.leader }
 func (n *Node) Err() error { return n.err }
 
 // last rend le numéro de la dernière entrée du journal, 0 s'il est vide.
-func (n *Node) last() int { return len(n.log) - 1 }
+func (n *Node) last() int { return n.base + len(n.log) - 1 }
+
+// at rend l'entrée i, entre base (dont seul le mandat est connu) et last.
+func (n *Node) at(i int) Entry { return n.log[i-n.base] }
 
 // Propose ajoute des commandes au journal et rend les messages qui les copient aux autres. La première aura
 // le numéro first, et round est le tour de confirmation lancé par ces messages : sans commande, Propose sert
@@ -178,7 +190,7 @@ func (n *Node) Propose(cmds ...string) (first int, round uint64, msgs []Message,
 // Il faut aussi avoir validé une entrée de son mandat : avant, un nouveau chef a bien toutes les entrées
 // validées, mais il ne sait pas encore lesquelles le sont.
 func (n *Node) Confirmed() uint64 {
-	if n.role != Leader || n.log[n.commit].Term != n.term {
+	if n.role != Leader || n.at(n.commit).Term != n.term {
 		return 0
 	}
 	rounds := []uint64{n.round} // soi-même
@@ -191,8 +203,9 @@ func (n *Node) Confirmed() uint64 {
 
 // Committed rend les entrées validées depuis le dernier appel, dans l'ordre : à appliquer aux données.
 func (n *Node) Committed() []Entry {
-	entries := n.log[n.applied+1 : n.commit+1]
+	entries := n.log[n.applied+1-n.base : n.commit+1-n.base]
 	n.applied = n.commit
+	n.trim(entries)
 	return entries
 }
 
@@ -209,10 +222,15 @@ func (n *Node) Tick() []Message {
 func (n *Node) Step(m Message) []Message {
 	// Le message vient du réseau : rien de ce qu'il contient n'est sûr. Un inconnu ne vote pas, et un numéro
 	// négatif ferait planter le nœud.
-	if n.err != nil || m.To != n.id || !slices.Contains(n.peers, m.From) || m.Index < 0 || m.Commit < 0 {
+	if n.err != nil || !n.valid(m) {
 		return nil
 	}
 	return n.persist(n.step(m))
+}
+
+// valid dit si un message reçu est possible.
+func (n *Node) valid(m Message) bool {
+	return m.To == n.id && slices.Contains(n.peers, m.From) && m.Index >= 0 && m.Commit >= 0
 }
 
 // tick fait le travail de Tick, en mémoire seulement.
@@ -249,7 +267,7 @@ func (n *Node) tick() []Message {
 	var msgs []Message
 	for _, p := range n.peers {
 		msgs = append(msgs, Message{Kind: VoteRequest, From: n.id, To: p, Term: n.term,
-			Index: n.last(), LogTerm: n.log[n.last()].Term})
+			Index: n.last(), LogTerm: n.at(n.last()).Term})
 	}
 	return msgs
 }
@@ -315,6 +333,11 @@ func (n *Node) step(m Message) []Message {
 			// Son journal diffère du nôtre avant cette entrée : on réessaie plus tôt, sans jamais revenir
 			// sous match (le refus est peut-être un vieux message).
 			n.next[m.From] = max(n.match[m.From]+1, min(n.next[m.From], m.Index+1))
+			if n.next[m.From] <= n.base {
+				// Ce qu'il lui faut est oublié : il recevra les données elles-mêmes, telles qu'elles sont ici.
+				return []Message{{Kind: Snapshot, From: n.id, To: m.From, Term: n.term,
+					Index: n.applied, LogTerm: n.at(n.applied).Term}}
+			}
 			return []Message{n.appendTo(m.From)}
 		}
 		n.match[m.From] = max(n.match[m.From], m.Index) // une réponse en retard ne fait pas reculer
@@ -328,7 +351,7 @@ func (n *Node) step(m Message) []Message {
 // d'un mandat plus récent ou, à mandat égal, un journal au moins aussi long. Une entrée validée est chez
 // la majorité, et il faut une majorité de voix : un candidat à qui il en manque une est donc refusé.
 func (n *Node) upToDate(m Message) bool {
-	mine := n.log[n.last()].Term
+	mine := n.at(n.last()).Term
 	return m.LogTerm > mine || m.LogTerm == mine && m.Index >= n.last()
 }
 
@@ -340,12 +363,21 @@ func (n *Node) accept(m Message) (index int, ok bool) {
 	if m.Index > n.last() {
 		return n.last(), false
 	}
-	if n.log[m.Index].Term != m.LogTerm {
+	if m.Index < n.base {
+		// Le début du message est déjà dans nos données, donc validé : le chef a forcément les mêmes entrées.
+		known := min(n.base-m.Index, len(m.Entries))
+		m.Index, m.Entries = m.Index+known, m.Entries[known:]
+		if m.Index < n.base {
+			return m.Index, true
+		}
+		m.LogTerm = n.at(n.base).Term
+	}
+	if n.at(m.Index).Term != m.LogTerm {
 		return m.Index - 1, false
 	}
 	for i, e := range m.Entries {
 		at := m.Index + 1 + i
-		if at <= n.last() && n.log[at].Term == e.Term {
+		if at <= n.last() && n.at(at).Term == e.Term {
 			continue // déjà là. Ne surtout pas couper ici : un vieux message effacerait la suite
 		}
 		if at <= n.commit {
@@ -355,7 +387,7 @@ func (n *Node) accept(m Message) (index int, ok bool) {
 		}
 		// Conflit, ou fin du journal : le chef a raison. Le « :at » du milieu force append à copier dans un
 		// nouveau tableau : l'ancien est peut-être encore dans des messages en route.
-		n.log = append(n.log[:at:at], m.Entries[i:]...)
+		n.log = append(n.log[:at-n.base:at-n.base], m.Entries[i:]...)
 		n.savedLog = min(n.savedLog, at-1) // à partir d'ici, le disque a l'ancienne version
 		break
 	}
@@ -372,7 +404,7 @@ func (n *Node) accept(m Message) (index int, ok bool) {
 // donc qu'une entrée de notre mandat soit copiée : elle valide alors les anciennes avec elle.
 // C'est pour ça qu'un nouveau chef commence par une entrée vide.
 func (n *Node) advance() {
-	for i := n.last(); i > n.commit && n.log[i].Term == n.term; i-- {
+	for i := n.last(); i > n.commit && n.at(i).Term == n.term; i-- {
 		copies := 1 // la nôtre
 		for _, p := range n.peers {
 			if n.match[p] >= i {
@@ -420,10 +452,14 @@ func (n *Node) replicate() []Message {
 func (n *Node) appendTo(p int) Message {
 	prev := n.next[p] - 1
 	end, size := prev+1, 0
+	if prev < n.base { // il lui manque des entrées oubliées : un simple battement, son refus demandera une photo
+		prev, end = n.base, n.base+1
+		size = maxBytes
+	}
 	for end <= n.last() && end-prev <= n.batch && size < maxBytes {
-		size += len(n.log[end].Cmd)
+		size += len(n.at(end).Cmd)
 		end++
 	}
-	return Message{Kind: Append, From: n.id, To: p, Term: n.term, Index: prev, LogTerm: n.log[prev].Term,
-		Entries: n.log[prev+1 : end], Commit: n.commit, Round: n.round}
+	return Message{Kind: Append, From: n.id, To: p, Term: n.term, Index: prev, LogTerm: n.at(prev).Term,
+		Entries: n.log[prev+1-n.base : end-n.base], Commit: n.commit, Round: n.round}
 }

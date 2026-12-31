@@ -20,7 +20,6 @@ import (
 
 	"github.com/PiotrGc/kv-go/internal/aof"
 	"github.com/PiotrGc/kv-go/internal/metrics"
-	"github.com/PiotrGc/kv-go/internal/raft"
 	"github.com/PiotrGc/kv-go/internal/server"
 	"github.com/PiotrGc/kv-go/internal/store"
 )
@@ -151,23 +150,15 @@ func main() {
 	// un autre kv-go lancé avec les mêmes options.
 	var cluster *server.Cluster
 	if nodes != nil {
-		var peers []int
-		for i := range nodes {
-			if i+1 != *clusterID {
-				peers = append(peers, i+1)
-			}
-		}
-		node, raftLog, err := raft.Open(*clusterFile, *clusterID, peers, server.ElectionTimeout)
-		if err != nil {
+		if cluster, err = server.NewCluster(db, *clusterFile, *clusterID, nodes, password); err != nil {
 			log.Fatal(err)
 		}
-		cluster = server.NewCluster(db, node, *clusterID, nodes, password)
 		defer func() {
-			cluster.Close() // avant son fichier
-			if err := raftLog.Close(); err != nil {
+			if err := cluster.Close(); err != nil {
 				log.Printf("journal du cluster : %v", err)
 			}
 		}()
+		journal = cluster.Journal() // pour ses métriques
 		log.Printf("cluster EXPÉRIMENTAL : nœud %d parmi %v, journal %s", *clusterID, nodes, *clusterFile)
 	}
 	log.Printf("kv-go écoute sur %s (maxmemory %s %s, appendonly %v, appendfsync %s, mot de passe %v) — Ctrl+C pour arrêter",

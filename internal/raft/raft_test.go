@@ -7,7 +7,9 @@ package raft
 import (
 	"errors"
 	"fmt"
+	"iter"
 	"math/rand/v2"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -30,6 +32,7 @@ type cluster struct {
 	calm    bool         // vrai : plus de pertes, de retards ni de coupures
 	stopped []int        // jusqu'à quel tick le nœud est arrêté (il garde sa mémoire, sauf si restart l'efface)
 	small   bool         // messages d'une ou deux entrées
+	forget  bool         // presque aucune entrée appliquée gardée en mémoire : beaucoup de photos (V2.4)
 	disks   [][][][]byte // les lignes écrites sur le disque de chaque nœud : tout ce qui survit à un redémarrage
 	cut     []int        // jusqu'à quel tick le nœud est isolé : il tourne, mais rien ne passe
 
@@ -40,6 +43,7 @@ type cluster struct {
 	applied   []int          // combien d'entrées chaque nœud a appliquées
 	reads     []read         // les lectures en attente de confirmation
 	served    int            // combien de lectures ont été confirmées
+	installed int            // combien de photos ont été installées
 	figure8   int            // combien de fois un chef avait une ancienne entrée sur la majorité sans pouvoir la valider
 }
 
@@ -47,7 +51,9 @@ type cluster struct {
 type snapshot struct {
 	term uint64
 	role Role
-	log  []Entry
+	base int
+	log  []Entry // tel quel, sans les entrées oubliées
+	full []Entry // avec elles
 }
 
 // read : une lecture demandée au nœud id, chef du mandat term, au tour round. Elle doit voir au moins les want
@@ -66,7 +72,7 @@ type commit struct {
 }
 
 func newCluster(t *testing.T, size int, seed uint64) *cluster {
-	c := &cluster{t: t, rng: rand.New(rand.NewPCG(seed, 0)), small: seed%4 < 2, nodes: make([]*Node, size+1), disks: make([][][][]byte, size+1),
+	c := &cluster{t: t, rng: rand.New(rand.NewPCG(seed, 0)), small: seed%4 < 2, forget: seed%8 < 4, nodes: make([]*Node, size+1), disks: make([][][][]byte, size+1),
 		stopped: make([]int, size+1), cut: make([]int, size+1), leaders: map[uint64]int{},
 		before: make([]snapshot, size+1), committed: make([]commit, 1), applied: make([]int, size+1)}
 	for id := 1; id <= size; id++ {
@@ -92,10 +98,17 @@ func (c *cluster) start(id int) {
 		c.disks[id] = append(c.disks[id], cmds...)
 		return nil
 	})
+	var ph photo
 	for _, l := range c.disks[id] {
-		if err := n.replay(l); err != nil {
+		if err := n.replay(l, &ph); err != nil {
 			c.fail("le nœud %d ne peut pas relire son disque : %v", id, err)
 		}
+	}
+	if want := slices.Collect(c.state(n.Applied())); !reflect.DeepEqual(ph.state, want) {
+		c.fail("le nœud %d relit %d données, %d attendues à l'entrée %d", id, len(ph.state), len(want), n.Applied())
+	}
+	if c.forget {
+		n.keep = c.rng.IntN(400) // de 0 à 6 entrées
 	}
 	// Un scénario sur deux envoie le journal par tout petits morceaux : les nœuds restent plus longtemps à moitié
 	// à jour, et c'est la seule façon de passer par le piège de la figure 8.
@@ -103,7 +116,30 @@ func (c *cluster) start(id int) {
 		n.batch = 1 + c.rng.IntN(2)
 	}
 	c.nodes[id] = n
-	c.applied[id] = 0 // les données étaient en mémoire : il les refait en appliquant tout depuis le début
+	c.applied[id] = n.Applied() // il repart de sa photo, et refait la suite
+}
+
+// state rend les données à l'entrée index. Ici, ce sont simplement toutes les commandes appliquées jusque-là.
+func (c *cluster) state(index int) iter.Seq[[][]byte] {
+	return func(yield func([][]byte) bool) {
+		for _, e := range c.committed[1 : index+1] {
+			if !yield([][]byte{[]byte(e.Cmd)}) {
+				return
+			}
+		}
+	}
+}
+
+// full rend tout le journal d'un nœud, entrées oubliées comprises : elles étaient appliquées, donc validées.
+func (c *cluster) full(n *Node) []Entry {
+	var log []Entry
+	for _, e := range c.committed[:n.base+1] {
+		log = append(log, e.Entry)
+	}
+	if log[n.base].Term != n.log[0].Term {
+		c.fail("mandat %d retenu pour l'entrée %d, %d attendu", n.log[0].Term, n.base, log[n.base].Term)
+	}
+	return append(log, n.log[1:]...)
 }
 
 // restart coupe le nœud id entre deux actions et le recrée : il doit retrouver son mandat, son vote et son
@@ -111,7 +147,7 @@ func (c *cluster) start(id int) {
 func (c *cluster) restart(id int) {
 	old := c.nodes[id]
 	c.start(id)
-	if n := c.nodes[id]; n.term != old.term || n.votedFor != old.votedFor || !slices.Equal(n.log, old.log) {
+	if n := c.nodes[id]; n.term != old.term || n.votedFor != old.votedFor || !slices.Equal(c.full(n), c.full(old)) {
 		c.fail("le nœud %d a oublié quelque chose en redémarrant", id)
 	}
 	c.check(id)
@@ -161,10 +197,23 @@ func (c *cluster) check(id int) {
 		}
 		return true // confirmée, ou abandonnée parce que ce nœud n'est plus chef
 	})
-	if len(fresh) == 0 && n.term == old.term && n.role == old.role && slices.Equal(n.log, old.log) {
+	if len(fresh) == 0 && n.term == old.term && n.role == old.role && n.base == old.base && slices.Equal(n.log, old.log) {
 		return
 	}
-	c.before[id] = snapshot{n.term, n.role, slices.Clone(n.log)}
+	// 5. (en premier : les autres ont besoin de la liste à jour) Machines à états identiques : la k-ième commande
+	// appliquée est la même sur tous les nœuds.
+	for _, e := range fresh {
+		c.applied[id]++
+		k := c.applied[id]
+		if k == len(c.committed) {
+			c.committed = append(c.committed, commit{e, n.term})
+		} else if c.committed[k].Entry != e {
+			c.fail("le nœud %d applique %v en position %d, un autre y a appliqué %v", id, e, k, c.committed[k].Entry)
+		}
+	}
+
+	log := c.full(n)
+	c.before[id] = snapshot{n.term, n.role, n.base, slices.Clone(n.log), log}
 	if n.term < old.term {
 		c.fail("le nœud %d recule du mandat %d au mandat %d", id, old.term, n.term)
 	}
@@ -179,33 +228,21 @@ func (c *cluster) check(id int) {
 
 	// 2. Un chef n'efface et ne change rien dans son journal : il ajoute à la fin.
 	if n.role == Leader && old.role == Leader && n.term == old.term &&
-		(len(n.log) < len(old.log) || !slices.Equal(n.log[:len(old.log)], old.log)) {
+		(len(log) < len(old.full) || !slices.Equal(log[:len(old.full)], old.full)) {
 		c.fail("le chef %d a modifié son propre journal", id)
 	}
 
 	// 3. Journaux concordants : si deux journaux ont une entrée de même numéro et de même mandat, tout est
 	// identique jusqu'à elle. On cherche donc la dernière entrée de même mandat, et on compare le début.
 	for other := 1; other < len(c.nodes); other++ {
-		o := c.nodes[other].log
-		for i := min(len(n.log), len(o)) - 1; i > 0; i-- {
-			if n.log[i].Term == o[i].Term {
-				if !slices.Equal(n.log[:i+1], o[:i+1]) {
+		o := c.full(c.nodes[other])
+		for i := min(len(log), len(o)) - 1; i > 0; i-- {
+			if log[i].Term == o[i].Term {
+				if !slices.Equal(log[:i+1], o[:i+1]) {
 					c.fail("les journaux de %d et %d diffèrent avant l'entrée %d", id, other, i)
 				}
 				break
 			}
-		}
-	}
-
-	// 5. (avant la 4, qui a besoin de la liste à jour) Machines à états identiques : la k-ième commande
-	// appliquée est la même sur tous les nœuds.
-	for _, e := range fresh {
-		c.applied[id]++
-		k := c.applied[id]
-		if k == len(c.committed) {
-			c.committed = append(c.committed, commit{e, n.term})
-		} else if c.committed[k].Entry != e {
-			c.fail("le nœud %d applique %v en position %d, un autre y a appliqué %v", id, e, k, c.committed[k].Entry)
 		}
 	}
 
@@ -216,8 +253,9 @@ func (c *cluster) check(id int) {
 		if leader.role != Leader {
 			continue
 		}
+		log := c.full(leader)
 		for k, e := range c.committed[1:] {
-			if e.by < leader.term && (k+1 >= len(leader.log) || leader.log[k+1] != e.Entry) {
+			if e.by < leader.term && (k+1 >= len(log) || log[k+1] != e.Entry) {
 				c.fail("il manque au chef %d (mandat %d) l'entrée %d, validée au mandat %d", l, leader.term, k+1, e.by)
 			}
 		}
@@ -226,7 +264,7 @@ func (c *cluster) check(id int) {
 	// Pas une règle : on compte les fois où le piège de la figure 8 se présente, pour prouver que les
 	// scénarios passent bien par là.
 	if n.role == Leader {
-		for i := n.commit + 1; i < len(n.log) && n.log[i].Term < n.term; i++ {
+		for i := n.commit + 1; i <= n.last() && n.at(i).Term < n.term; i++ {
 			copies := 1
 			for _, m := range n.match {
 				if m >= i {
@@ -290,10 +328,18 @@ func (c *cluster) tick() {
 		if c.stopped[m.To] > c.now || c.cut[m.To] > c.now || c.cut[m.From] > c.now {
 			continue // perdu : un des deux bouts est coupé
 		}
-		c.send(c.nodes[m.To].Step(m))
+		if m.Kind == Snapshot {
+			c.install(m)
+		} else {
+			c.send(c.nodes[m.To].Step(m))
+		}
 		c.check(m.To)
 	}
 	for id := 1; id < len(c.nodes); id++ {
+		// De temps en temps, le fichier est réécrit : une photo, puis la suite du journal.
+		if c.rng.IntN(60) == 0 {
+			c.disks[id] = slices.Collect(c.nodes[id].Photo(c.state(c.applied[id])))
+		}
 		if c.stopped[id] <= c.now {
 			c.send(c.nodes[id].Tick())
 			c.check(id)
@@ -302,6 +348,22 @@ func (c *cluster) tick() {
 			}
 		}
 	}
+}
+
+// install livre une photo : les données telles qu'elles étaient chez le chef à l'entrée m.Index.
+func (c *cluster) install(m Message) {
+	if m.LogTerm != c.committed[m.Index].Term {
+		c.fail("photo de l'entrée %d avec le mandat %d, %d attendu", m.Index, m.LogTerm, c.committed[m.Index].Term)
+	}
+	ok, msgs := c.nodes[m.To].Install(m, c.state(m.Index))
+	if ok {
+		if m.Index < c.applied[m.To] {
+			c.fail("une vieille photo ramène le nœud %d de %d à %d", m.To, c.applied[m.To], m.Index)
+		}
+		c.applied[m.To] = m.Index
+		c.installed++
+	}
+	c.send(msgs)
 }
 
 // heal arrête toutes les pannes. Les messages déjà en route arrivent quand même.
@@ -349,10 +411,10 @@ func (c *cluster) leader() int {
 // jour (sinon, un cluster qui ne fait jamais rien passerait le test).
 // À 3 nœuds, une seule voix en plus de la sienne suffit : les votes comptés en double ne se voient qu'à 5.
 func TestSurete(t *testing.T) {
-	var entries, figure8, served atomic.Int64 // les scénarios tournent en parallèle, chacun avec son cluster
+	var entries, figure8, served, installed atomic.Int64 // les scénarios tournent en parallèle, chacun avec son cluster
 	t.Cleanup(func() {
-		t.Logf("%d entrées validées pendant les pannes, %d lectures confirmées, %d passages par le piège de la figure 8",
-			entries.Load(), served.Load(), figure8.Load())
+		t.Logf("%d entrées validées pendant les pannes, %d lectures confirmées, %d photos installées, %d passages par le piège de la figure 8",
+			entries.Load(), served.Load(), installed.Load(), figure8.Load())
 	})
 	for seed := range uint64(5000) {
 		t.Run(fmt.Sprintf("graine=%d", seed), func(t *testing.T) {
@@ -364,6 +426,7 @@ func TestSurete(t *testing.T) {
 			c.heal()
 			c.run(300)
 			c.progress("après les pannes")
+			installed.Add(int64(c.installed))
 			figure8.Add(int64(c.figure8))
 		})
 	}
@@ -444,8 +507,8 @@ func TestAncienChefPrevenu(t *testing.T) {
 // d'un ancien mandat. Le chef ne doit la valider qu'avec une entrée de son propre mandat.
 func TestFigure8(t *testing.T) {
 	n := New(1, []int{2, 3, 4, 5}, func() int { return 1 }, noDisk)
-	n.replay(line("VOTE", "3", "0"))
-	n.replay(line("ENTRY", "1", "2", "ancienne"))
+	n.replay(line("VOTE", "3", "0"), nil)
+	n.replay(line("ENTRY", "1", "2", "ancienne"), nil)
 	n.Tick() // candidat au mandat 4
 	for _, p := range []int{2, 3} {
 		n.Step(Message{Kind: VoteReply, From: p, To: 1, Term: 4, OK: true})

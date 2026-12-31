@@ -360,6 +360,14 @@ func (s *Store) Snapshot(begin func()) iter.Seq[[][]byte] {
 	}
 }
 
+// Take remplace toutes les données par celles de other, qui ne doit plus servir ensuite. Pour un nœud de cluster
+// qui vient de recevoir une photo complète (V2.4).
+func (s *Store) Take(other *Store) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data, s.expires, s.used, s.lastUse = other.data, other.expires, other.used, other.lastUse
+}
+
 // Len rend le nombre de clés en mémoire, y compris celles qui ont expiré sans être encore
 // supprimées (comme DBSIZE chez Redis).
 func (s *Store) Len() int {
