@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"os"
 	"os/exec"
@@ -46,12 +47,15 @@ type cluster struct {
 func newCluster(t *testing.T, count int) *cluster {
 	c := &cluster{t: t, dir: t.TempDir()}
 	for i := range c.addrs {
-		ln, err := net.Listen("tcp", "127.0.0.1:0") // un port libre, rendu tout de suite pour kv-go
-		if err != nil {
-			t.Fatal(err)
+		// Un port libre, rendu tout de suite pour kv-go. Pas « :0 » : Linux le choisirait au-dessus de 32768, là où il
+		// prend aussi les ports de départ de toutes les connexions, et une d'elles l'occuperait pendant que le nœud est tué.
+		for c.addrs[i] == "" {
+			ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", 10000+rand.IntN(20000)))
+			if err == nil {
+				c.addrs[i] = ln.Addr().String()
+				ln.Close()
+			}
 		}
-		c.addrs[i] = ln.Addr().String()
-		ln.Close()
 	}
 	if err := os.WriteFile(filepath.Join(c.dir, "mdp"), []byte(testPassword), 0o600); err != nil {
 		t.Fatal(err)

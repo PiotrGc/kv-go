@@ -71,6 +71,7 @@ type Cluster struct {
 	// Seulement pour la goroutine run.
 	node    *raft.Node
 	sending bool             // une photo part vers un autre nœud
+	opened  int              // la dernière entrée du fichier au démarrage
 	now     int64            // l'heure que voient les commandes (UnixMilli)
 	index   int              // la dernière entrée exécutée
 	writes  map[int]*request // les écritures en attente, par numéro d'entrée
@@ -113,7 +114,7 @@ func NewCluster(db *store.Store, path string, id int, addrs []string, password s
 		}
 	}
 	db.Take(loaded)
-	c.index = c.node.Applied()
+	c.index, c.opened = c.node.Applied(), c.node.Last()
 	db.Now = func() time.Time { return time.UnixMilli(c.now) }
 	// La réécriture du paquet aof, la même que sans cluster : automatique à partir de 64 Mio, ou par BGREWRITEAOF.
 	c.journal.Snapshot, db.OnRewrite = c.photo, c.journal.Rewrite
@@ -200,6 +201,13 @@ func (c *Cluster) run() {
 	ticker := time.NewTicker(clusterTick)
 	defer ticker.Stop()
 	for {
+		// Au démarrage, le nœud ne sait pas encore lesquelles de ses entrées sont validées. Une photo prise trop tôt les
+		// garderait toutes : le fichier, réécrit pour rien, doublerait avant l'essai suivant. On la fait donc attendre
+		// (un channel nil n'est jamais prêt).
+		var photos chan photoRequest
+		if c.index >= min(c.opened, c.node.Last()) {
+			photos = c.photos
+		}
 		var msgs []raft.Message
 		select {
 		case <-c.stop:
@@ -208,7 +216,7 @@ func (c *Cluster) run() {
 			msgs = c.tick()
 		case m := <-c.in:
 			msgs = c.node.Step(m)
-		case p := <-c.photos:
+		case p := <-photos:
 			p.begin()
 			p.reply <- c.node.Photo(c.db.Snapshot(func() {}))
 		case i := <-c.installs:

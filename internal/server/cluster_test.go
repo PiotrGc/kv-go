@@ -6,6 +6,8 @@ import (
 	"bufio"
 	"bytes"
 	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -169,6 +171,47 @@ func TestPhotoFidele(t *testing.T) {
 	for _, bad := range [][][]byte{args("DEL a"), args("SET a"), args("PEXPIREAT a x"), {[]byte("SET"), []byte("k"), big}} {
 		if restore(loaded, bad) == nil {
 			t.Errorf("%.30q accepté dans une photo", bad)
+		}
+	}
+}
+
+// TestReecritureAttend : au démarrage, le fichier ne se réécrit pas tant que le nœud ne sait pas ce qui est validé.
+// Sinon il garderait tout, et doublerait de taille de redémarrage en redémarrage.
+func TestReecritureAttend(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "raft")
+	node, _, journal, err := raft.Open(path, 1, []int{2, 3}, electionTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chef := &Cluster{db: store.New()}
+	m := raft.Message{Kind: raft.Append, From: 2, To: 1, Term: 1}
+	for range 100 {
+		m.Entries = append(m.Entries, raft.Entry{Term: 1, Cmd: chef.encode(args("SET k " + strings.Repeat("x", 1000)))})
+	}
+	node.Step(m)
+	journal.Close()
+
+	c, err := NewCluster(store.New(), path, 1, []string{"127.0.0.1:1", "127.0.0.1:1", "127.0.0.1:1"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	size := func() int64 { fi, _ := os.Stat(path); return fi.Size() }
+	before, _ := os.Stat(path)
+	if err := c.journal.Rewrite(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if now, _ := os.Stat(path); !os.SameFile(before, now) {
+		t.Fatalf("fichier déjà réécrit (%d octets) alors que rien n'est validé", size())
+	}
+
+	// Un chef dit que tout est validé : la réécriture finit, et ne garde qu'une valeur sur cent. Mandat 99 : ce nœud,
+	// seul, a pu se présenter entre-temps.
+	c.in <- raft.Message{Kind: raft.Append, From: 2, To: 1, Term: 99, Index: 100, LogTerm: 1, Commit: 100}
+	for end := time.Now().Add(10 * time.Second); size() > 2000; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("%d octets, le fichier ne rapetisse pas", size())
 		}
 	}
 }

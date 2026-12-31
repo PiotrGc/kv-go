@@ -154,6 +154,9 @@ func (n *Node) Leader() int { return n.leader }
 // en mémoire n'est peut-être pas sur le disque. Il faut le recréer à partir du fichier.
 func (n *Node) Err() error { return n.err }
 
+// Last rend le numéro de la dernière entrée du journal, appliquée ou non.
+func (n *Node) Last() int { return n.last() }
+
 // last rend le numéro de la dernière entrée du journal, 0 s'il est vide.
 func (n *Node) last() int { return n.base + len(n.log) - 1 }
 
